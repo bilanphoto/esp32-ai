@@ -1,0 +1,299 @@
+/*
+ * ============================================================================
+ * Xiaozhi Gemini AI — ESP32-C3 0.96" OLED Firmware (Arduino IDE)
+ * ============================================================================
+ * Features:
+ *   - Hardware: ESP32-C3 + 0.96" SSD1306 OLED + ES8311 Codec + NS4150B Amp
+ *   - Hands-Free Full-Duplex Voice & Instant Barge-In (พูดสวนได้ทันที ไม่ต้องกดปุ่ม)
+ *   - WiFi Manager (Captive Portal AP Mode: Xiaozhi-AI-XXXX -> 192.168.4.1)
+ *   - Xiaozhi-Style Board Settings Web UI (http://xiaozhi-ai.local or Board IP)
+ *   - Web OTA (.bin upload) + HTTP URL OTA Update
+ *   - Connects to Python Gemini Multimodal Live API Bridge Server
+ *
+ * Arduino IDE Board Settings:
+ *   - Board: ESP32C3 Dev Module
+ *   - USB CDC On Boot: Enabled
+ *   - Partition Scheme: Default 4MB with spiffs (หรือ Minimal SPIFFS / 16MB with OTA)
+ *   - Flash Mode: DIO
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+
+#include "board_config.h"
+#include "config_manager.h"
+#include "es8311_driver.h"
+#include "system_monitor.h"
+#include "oled_ui.h"
+#include "web_portal.h"
+#include "ws_client.h"
+
+// ============================================================================
+// Global Modules
+// ============================================================================
+ConfigManager  cfgMgr;
+ES8311Audio    audio;
+SystemMonitor  sysMon;
+OledUI         oled;
+WebPortal      portal(cfgMgr, audio, oled);
+BridgeWSClient bridge;
+
+// Runtime State
+volatile AiState currentState = AiState::BOOTING;
+volatile uint16_t latestMicRms = 0;
+bool isMuted = false;
+unsigned long lastSpeechMs = 0;
+unsigned long lastAiAudioMs = 0;
+uint8_t bargeInHitCount = 0;
+
+// Button handling (กดสั้น = Mute/Unmute, กดค้าง 5 วิ = เปิด WiFi Config AP)
+unsigned long btnPressStartMs = 0;
+bool btnWasPressed = false;
+bool btnLongTriggered = false;
+
+// ============================================================================
+// FreeRTOS Speaker Output Task (เล่นเสียงจาก RingBuffer ออก I2S ตลอดเวลา)
+// ============================================================================
+void speakerOutputTask(void* param) {
+  (void)param;
+  for (;;) {
+    audio.writeSpeakerFrame();
+    vTaskDelay(1);  // คืน CPU ให้ระบบ WiFi / WebSocket บน single-core C3
+  }
+}
+
+// ============================================================================
+// Helper: Update State & OLED
+// ============================================================================
+void setAppState(AiState st, const String& subtitle = "") {
+  currentState = st;
+  oled.setState(st, subtitle);
+}
+
+// ============================================================================
+// Handle Physical BOOT Button (Optional: Short = Mute, Hold 5s = WiFi Portal)
+// ============================================================================
+void handleBootButton() {
+  if (PIN_BOOT_BUTTON < 0) return;
+  bool pressed = (digitalRead(PIN_BOOT_BUTTON) == LOW);
+  unsigned long now = millis();
+
+  if (pressed && !btnWasPressed) {
+    btnWasPressed = true;
+    btnLongTriggered = false;
+    btnPressStartMs = now;
+  } else if (pressed && btnWasPressed && !btnLongTriggered) {
+    if (now - btnPressStartMs >= 5000) {
+      btnLongTriggered = true;
+      Serial.println("[BTN] Held 5s -> Entering WiFi Config AP Mode!");
+      audio.flushSpeaker();
+      portal.startConfigAP();
+      currentState = AiState::WIFI_CONFIG;
+    }
+  } else if (!pressed && btnWasPressed) {
+    if (!btnLongTriggered && (now - btnPressStartMs > 60)) {
+      // กดสั้นสลับ Mute / Unmute ไมโครโฟน
+      isMuted = !isMuted;
+      if (isMuted) {
+        audio.flushSpeaker();
+        setAppState(AiState::MUTED, "Mic Muted");
+        Serial.println("[BTN] Muted");
+      } else {
+        setAppState(AiState::IDLE, WiFi.localIP().toString());
+        Serial.println("[BTN] Unmuted");
+      }
+    }
+    btnWasPressed = false;
+  }
+}
+
+// ============================================================================
+// Hands-Free Mic Capture + Adaptive Barge-In (พูดสวนได้ทันที!)
+// ============================================================================
+void processHandsFreeAudio() {
+  if (currentState == AiState::OTA_UPDATING) return;
+
+  static int16_t micFrame[AUDIO_FRAME_SAMPLES];
+  size_t got = audio.readMicFrame(micFrame, AUDIO_FRAME_SAMPLES);
+  if (got == 0) return;
+
+  uint16_t rms = ES8311Audio::computeRMS(micFrame, got);
+  latestMicRms = rms;
+  oled.setAudioLevel(rms);
+
+  if (portal.isApMode() || !bridge.isSessionReady() || isMuted || !cfgMgr.cfg.handsFreeEnabled) {
+    return;
+  }
+  unsigned long now = millis();
+
+  bool aiCurrentlySpeaking = (currentState == AiState::SPEAKING) ||
+                             (audio.speakerBuffer.available() > AUDIO_FRAME_BYTES) ||
+                             (now - lastAiAudioMs < 350);
+
+  if (aiCurrentlySpeaking) {
+    // โหมดกำลังพูด: ใช้เกณฑ์ Barge-In ที่สูงกว่าเสียงสะท้อนลำโพง
+    // หากเสียงดังเกิน bargeInThreshold ต่อเนื่อง 6 เฟรม (120ms) -> ถือว่าผู้ใช้ "พูดสวน"!
+    if (rms >= cfgMgr.cfg.bargeInThreshold) {
+      bargeInHitCount++;
+      if (bargeInHitCount >= 6) {
+        Serial.printf("[Audio] BARGE-IN detected! (RMS=%u) Interrupting AI...\n", rms);
+        audio.flushSpeaker();       // ตัดเสียงลำโพงทันทีใน < 20ms
+        bridge.sendInterrupt();     // แจ้ง Bridge/Gemini หยุดตอบรอบเดิม
+        bargeInHitCount = 0;
+        lastSpeechMs = now;
+        setAppState(AiState::LISTENING, "Barge-In!");
+        bridge.sendAudioFrame(micFrame, got);
+      }
+    } else {
+      bargeInHitCount = 0;
+    }
+    return;
+  }
+
+  // โหมดปกติ (IDLE / LISTENING / THINKING):
+  // ส่งเสียงเข้า Gemini Live API แบบไวพิเศษ (ตอบทันทีไม่ต้องรอคิดนาน):
+  // - ขณะพูด: ส่งเสียงจริงทันที
+  // - หลังหยุดพูด 250ms: ส่ง silence ดิจิทัลสะอาดๆ 350ms เพื่อให้ Gemini VAD จบเทิร์นทันที!
+  if (rms >= cfgMgr.cfg.vadThreshold) {
+    lastSpeechMs = now;
+    if (currentState != AiState::LISTENING) {
+      setAppState(AiState::LISTENING);
+    }
+  }
+
+  unsigned long sinceSpeech = now - lastSpeechMs;
+  if (sinceSpeech < 260) {
+    bridge.sendAudioFrame(micFrame, got);
+  } else if (sinceSpeech < 650) {
+    static int16_t silenceFrame[AUDIO_FRAME_SAMPLES] = {0};
+    bridge.sendAudioFrame(silenceFrame, AUDIO_FRAME_SAMPLES);
+  } else if (currentState == AiState::LISTENING) {
+    setAppState(AiState::THINKING);
+  }
+}
+
+// ============================================================================
+// Setup
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n=== Xiaozhi Gemini AI (ESP32-C3) v" FW_VERSION " ===");
+
+  if (PIN_BOOT_BUTTON >= 0) pinMode(PIN_BOOT_BUTTON, INPUT_PULLUP);
+  if (PIN_STATUS_LED >= 0) {
+    pinMode(PIN_STATUS_LED, OUTPUT);
+    digitalWrite(PIN_STATUS_LED, LOW);
+  }
+
+  // 1. Load NVS Config & Init System Monitor (Battery ADC / Temp)
+  cfgMgr.begin();
+  sysMon.begin();
+
+  // 2. Init Shared I2C Bus (SSD1306 OLED + ES8311 Codec) & Scan Devices
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+  portal.i2cSummary = ES8311Audio::scanI2CDevices();
+  Serial.printf("[I2C] Detected devices (SDA=%d, SCL=%d): %s\n",
+                PIN_I2C_SDA, PIN_I2C_SCL, portal.i2cSummary.c_str());
+
+  // 3. Init OLED UI
+  oled.begin();
+  delay(600);
+
+  // 4. Init ES8311 Audio Codec + Full-Duplex I2S
+  audio.begin(cfgMgr.cfg.speakerVolume, cfgMgr.cfg.micGain);
+
+  // 5. Start Speaker Output Task
+  xTaskCreate(speakerOutputTask, "spk_task", 3072, nullptr, 2, nullptr);
+
+  // 6. Wire WebPortal Callbacks
+  portal.isBridgeConnectedFn = []() { return bridge.isSessionReady(); };
+  portal.getLiveRmsFn = []() { return (uint16_t)latestMicRms; };
+  portal.fillSystemStatusFn = [](JsonObject obj) {
+    SystemStatus st = sysMon.readStatus(cfgMgr.cfg, audio.isCodecPresent(), portal.i2cSummary);
+    SystemMonitor::fillJson(obj, st);
+  };
+  portal.onTestPromptFn = [](const String& txt) {
+    if (!bridge.isSessionReady()) return false;
+    setAppState(AiState::THINKING, "Thinking...");
+    return bridge.sendTextPrompt(txt);
+  };
+  portal.onConfigUpdated = []() {
+    if (!portal.isApMode() && WiFi.status() == WL_CONNECTED) {
+      bridge.reconnect(cfgMgr.cfg);
+    }
+  };
+
+  // 7. Wire Bridge WebSocket Callbacks
+  bridge.onAudioReceived = [](const uint8_t* data, size_t len) {
+    if (isMuted) return;
+    lastAiAudioMs = millis();
+    audio.speakerBuffer.write(data, len);
+    if (currentState != AiState::SPEAKING) {
+      setAppState(AiState::SPEAKING, "AI Speaking");
+    }
+  };
+
+  bridge.onInterruptedReceived = []() {
+    audio.flushSpeaker();
+    setAppState(AiState::LISTENING, "Listening...");
+  };
+
+  bridge.onStateReceived = [](AiState st, const String& text) {
+    if (isMuted && st != AiState::ERROR_STATE) return;
+    setAppState(st, text.length() > 0 ? text : WiFi.localIP().toString());
+  };
+
+  bridge.onConnectionChanged = [](bool connected) {
+    if (PIN_STATUS_LED >= 0) digitalWrite(PIN_STATUS_LED, connected ? HIGH : LOW);
+    if (!connected && !portal.isApMode()) {
+      setAppState(AiState::CONNECTING, WiFi.localIP().toString());
+    }
+  };
+
+  bridge.onStatusRequested = [](JsonObject out) {
+    SystemStatus st = sysMon.readStatus(cfgMgr.cfg, audio.isCodecPresent(), portal.i2cSummary);
+    SystemMonitor::fillJson(out, st);
+  };
+
+  bridge.onSetVolumeRequested = [](int volume) -> uint8_t {
+    uint8_t v = (uint8_t)constrain(volume, 0, 100);
+    cfgMgr.cfg.speakerVolume = v;
+    cfgMgr.save();
+    audio.setSpeakerVolume(v);
+    Serial.printf("[AI Tool] Speaker volume set to %u%%\n", v);
+    return v;
+  };
+
+  // 8. Connect WiFi or launch Captive Portal AP
+  WiFi.setAutoReconnect(true);
+  if (portal.beginWiFiOrAP()) {
+    setAppState(AiState::CONNECTING, WiFi.localIP().toString());
+    bridge.begin(cfgMgr.cfg);
+  }
+}
+
+// ============================================================================
+// Main Loop
+// ============================================================================
+void loop() {
+  handleBootButton();
+  portal.loop();
+
+  if (!portal.isApMode()) {
+    bridge.loop();
+    processHandsFreeAudio();
+
+    // หาก AI พูดจบแล้วและไม่มีเสียงค้างในบัฟเฟอร์ กลับสู่สถานะ IDLE
+    if (currentState == AiState::SPEAKING &&
+        audio.speakerBuffer.available() == 0 &&
+        millis() - lastAiAudioMs > 500) {
+      setAppState(AiState::IDLE, WiFi.localIP().toString());
+    }
+  }
+
+  oled.tick();
+  delay(1);
+}

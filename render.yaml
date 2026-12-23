@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: xiaozhi-gemini-bridge
+    runtime: python
+    rootDir: bridge_server
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash-native-audio-preview-12-2025

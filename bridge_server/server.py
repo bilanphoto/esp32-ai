@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""
+Xiaozhi Gemini AI — Python Bridge & OTA Server
+==============================================
+ทำหน้าที่เป็นตัวกลาง (Bridge) ความหน่วงต่ำระหว่างบอร์ด ESP32-C3 กับ Google Gemini Live API:
+  - รับเสียง 16kHz 16-bit PCM (Binary WebSocket) จาก ESP32-C3 -> ส่งขึ้น Gemini Live API
+  - รับเสียงตอบกลับ 24kHz 16-bit PCM จาก Gemini Live API -> แปลงเป็น 16kHz -> ส่งลง ESP32-C3
+  - รองรับการพูดสวน (Barge-In / Interrupt) แบบ Real-time
+  - ให้บริการไฟล์เฟิร์มแวร์ .bin สำหรับ HTTP URL OTA ที่ /ota/<filename>.bin
+"""
+
+import array
+import asyncio
+import base64
+import json
+import logging
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Optional
+
+from aiohttp import WSMsgType, web
+from dotenv import load_dotenv
+import websockets
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("xiaozhi-bridge")
+
+BRIDGE_HOST = os.getenv("BRIDGE_HOST", "0.0.0.0")
+BRIDGE_PORT = int(os.getenv("PORT") or os.getenv("BRIDGE_PORT", "8765"))
+DEFAULT_GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+DEFAULT_GEMINI_MODEL = os.getenv(
+    "GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025"
+)
+OTA_DIR = Path(os.getenv("OTA_DIR", Path(__file__).parent / "ota"))
+OTA_DIR.mkdir(parents=True, exist_ok=True)
+
+GEMINI_LIVE_WS_BASE = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+ESP_FRAME_BYTES = 640  # 20ms @ 16kHz, 16-bit mono
+
+
+def resample_pcm16_24k_to_16k(pcm_24k: bytes) -> bytes:
+    """
+    แปลงเสียง 16-bit signed little-endian mono จาก 24kHz -> 16kHz (อัตราส่วน 3:2)
+    ใช้ linear interpolation แบบ pure Python ไม่ต้องพึ่ง numpy/scipy
+    """
+    if len(pcm_24k) < 4:
+        return b""
+    # ตัดให้เป็นจำนวน sample เต็ม (2 bytes ต่อ sample)
+    usable = len(pcm_24k) & ~1
+    src = array.array("h")
+    src.frombytes(pcm_24k[:usable])
+    if sys.byteorder != "little":
+        src.byteswap()
+
+    n_in = len(src)
+    n_out = (n_in * 2) // 3
+    if n_out <= 0:
+        return b""
+
+    dst = array.array("h", [0] * n_out)
+    for i in range(n_out):
+        pos = i * 1.5
+        idx = int(pos)
+        frac = pos - idx
+        s0 = src[idx]
+        s1 = src[idx + 1] if (idx + 1) < n_in else s0
+        val = int(s0 + (s1 - s0) * frac)
+        if val > 32767:
+            val = 32767
+        elif val < -32768:
+            val = -32768
+        dst[i] = val
+
+    if sys.byteorder != "little":
+        dst.byteswap()
+    return dst.tobytes()
+
+
+def get_lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+class GeminiBridgeSession:
+    def __init__(self, esp_ws: web.WebSocketResponse):
+        self.esp_ws = esp_ws
+        self.gemini_ws = None
+        self.gemini_task: Optional[asyncio.Task] = None
+        self.sender_task: Optional[asyncio.Task] = None
+        self.outbound_audio: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
+        self.pending_requests: dict[str, asyncio.Future] = {}
+        self.req_seq: int = 0
+        self.drop_until: float = 0.0
+        self.closed = False
+
+    async def request_esp_rpc(self, payload: dict, timeout: float = 1.8) -> dict:
+        """ส่งคำสั่งถามข้อมูล/ปรับค่าไปยัง ESP32-C3 แล้วรอคำตอบแบบ async"""
+        if self.esp_ws.closed:
+            return {"error": "ESP32 disconnected"}
+        self.req_seq += 1
+        req_id = f"r{self.req_seq}"
+        fut = asyncio.get_running_loop().create_future()
+        self.pending_requests[req_id] = fut
+        req = dict(payload)
+        req["req_id"] = req_id
+        try:
+            await self.send_esp_json(req)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {"error": "ESP32 status timeout"}
+        finally:
+            self.pending_requests.pop(req_id, None)
+
+    def resolve_esp_rpc(self, req_id: str, data: dict):
+        fut = self.pending_requests.get(req_id)
+        if fut and not fut.done():
+            fut.set_result(data)
+
+    def clear_outbound_audio(self):
+        while not self.outbound_audio.empty():
+            try:
+                self.outbound_audio.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _esp_audio_sender_loop(self):
+        """ส่งเสียง PCM 16kHz ลง ESP32-C3 ตามจังหวะเวลาจริง (20ms/เฟรม) ป้องกันบัฟเฟอร์ล้น"""
+        loop = asyncio.get_running_loop()
+        next_send = 0.0
+        burst_left = 0
+        try:
+            while not self.esp_ws.closed:
+                item = await self.outbound_audio.get()
+                if item is None:
+                    # สัญญาณจบเทิร์น (turnComplete) — ส่งหลังจากเล่นเสียงค้างหมดแล้ว
+                    next_send = 0.0
+                    burst_left = 0
+                    await self.send_esp_json({"type": "state", "state": "idle"})
+                    continue
+
+                now = loop.time()
+                if next_send == 0.0 or now - next_send > 0.2:
+                    # เริ่มเทิร์นใหม่: ส่ง 4 เฟรมแรกทันทีแบบไม่หน่วง เพื่อให้เสียงออกลำโพงไวสุด
+                    next_send = now
+                    burst_left = 4
+
+                if burst_left > 0:
+                    burst_left -= 1
+                else:
+                    delay = next_send - now
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+
+                if self.esp_ws.closed:
+                    break
+                await self.esp_ws.send_bytes(item)
+                next_send += 0.0195  # 19.5ms ต่อเฟรม 20ms (พอดีกับ I2S 16kHz ไม่ล้นและไม่ขาด)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("ESP audio sender loop stopped: %s", exc)
+
+    async def send_esp_json(self, payload: dict):
+        if not self.esp_ws.closed:
+            await self.esp_ws.send_str(json.dumps(payload, ensure_ascii=False))
+
+    async def start_gemini(self, cfg: dict):
+        await self.stop_gemini()
+
+        api_key = (cfg.get("api_key") or "").strip() or DEFAULT_GEMINI_API_KEY
+        if not api_key:
+            log.error("Missing Gemini API Key (not set on ESP32 nor in .env)")
+            await self.send_esp_json(
+                {"type": "error", "message": "Missing Gemini API Key"}
+            )
+            return
+
+        model = (cfg.get("model") or DEFAULT_GEMINI_MODEL).strip()
+        if not model.startswith("models/"):
+            model_path = f"models/{model}"
+        else:
+            model_path = model
+
+        voice = (cfg.get("voice") or "Aoede").strip()
+        system_prompt = (
+            cfg.get("system_prompt")
+            or "คุณคือเสี่ยวจื้อ (Xiaozhi) หุ่นยนต์ AI ผู้ช่วยภาษาไทย ตอบทันที สั้น กระชับ ตรงประเด็น ไม่เกริ่นนำยาว และพูดโต้ตอบได้ทันทีเมื่อถูกพูดแทรก"
+        )
+
+        url = f"{GEMINI_LIVE_WS_BASE}?key={api_key}"
+        log.info("Connecting to Gemini Live API (%s, voice=%s)...", model_path, voice)
+
+        try:
+            self.gemini_ws = await websockets.connect(
+                url,
+                max_size=8 * 1024 * 1024,
+                ping_interval=20,
+                ping_timeout=20,
+            )
+        except Exception as exc:
+            log.error("Failed to connect to Gemini Live API: %s", exc)
+            await self.send_esp_json(
+                {"type": "error", "message": "Gemini Connect Failed"}
+            )
+            return
+
+        gen_cfg = {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice,
+                    }
+                }
+            },
+        }
+        # ปิด Thinking Budget บน Gemini 2.5 เพื่อให้ตอบกลับทันทีแบบโรบอท ไม่หยุดคิดก่อนตอบ
+        if "2.5" in model_path:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+        setup_msg = {
+            "setup": {
+                "model": model_path,
+                "generationConfig": gen_cfg,
+                "realtimeInputConfig": {
+                    "automaticActivityDetection": {
+                        "disabled": False,
+                        "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                        "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                        "prefixPaddingMs": 40,
+                        "silenceDurationMs": 250,
+                    }
+                },
+                "systemInstruction": {
+                    "parts": [
+                        {
+                            "text": (
+                                system_prompt
+                                + "\n\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC และหากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume"
+                            )
+                        }
+                    ]
+                },
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": "get_system_status",
+                                "description": "ตรวจสอบสถานะระบบจริงของบอร์ด ESP32-C3 เช่น เปอร์เซ็นต์และแรงดันแบตเตอรี่ อุณหภูมิชิป สัญญาณ WiFi ไอพี RAM ที่เหลือ เวลาเปิดเครื่อง ระดับเสียง และอุปกรณ์ I2C",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {},
+                                },
+                            },
+                            {
+                                "name": "set_speaker_volume",
+                                "description": "ปรับความดังลำโพงของหุ่นยนต์ ESP32-C3 (0 ถึง 100 เปอร์เซ็นต์)",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "volume": {
+                                            "type": "INTEGER",
+                                            "description": "ระดับเสียง 0 ถึง 100",
+                                        }
+                                    },
+                                    "required": ["volume"],
+                                },
+                            },
+                        ]
+                    }
+                ],
+            }
+        }
+        await self.gemini_ws.send(json.dumps(setup_msg))
+        self.clear_outbound_audio()
+        self.sender_task = asyncio.create_task(self._esp_audio_sender_loop())
+        self.gemini_task = asyncio.create_task(self._gemini_recv_loop())
+
+    async def stop_gemini(self):
+        self.clear_outbound_audio()
+        if self.sender_task and not self.sender_task.done():
+            self.sender_task.cancel()
+            try:
+                await self.sender_task
+            except asyncio.CancelledError:
+                pass
+        self.sender_task = None
+        if self.gemini_task and not self.gemini_task.done():
+            self.gemini_task.cancel()
+            try:
+                await self.gemini_task
+            except asyncio.CancelledError:
+                pass
+        self.gemini_task = None
+        if self.gemini_ws:
+            try:
+                await self.gemini_ws.close()
+            except Exception:
+                pass
+            self.gemini_ws = None
+
+    async def forward_audio_to_gemini(self, pcm_16k: bytes):
+        if not self.gemini_ws:
+            return
+        msg = {
+            "realtimeInput": {
+                "mediaChunks": [
+                    {
+                        "mimeType": "audio/pcm;rate=16000",
+                        "data": base64.b64encode(pcm_16k).decode("ascii"),
+                    }
+                ]
+            }
+        }
+        try:
+            await self.gemini_ws.send(json.dumps(msg))
+        except Exception as exc:
+            log.warning("Failed sending audio chunk to Gemini: %s", exc)
+
+    async def handle_barge_in(self):
+        log.info("ESP32 triggered BARGE-IN -> dropping remaining audio of current turn")
+        self.drop_until = asyncio.get_running_loop().time() + 1.5
+        self.clear_outbound_audio()
+
+    async def send_text_prompt(self, text: str):
+        if not self.gemini_ws or not text.strip():
+            return
+        log.info("Sending text prompt to Gemini: %s", text)
+        self.drop_until = 0.0
+        msg = {
+            "clientContent": {
+                "turns": [
+                    {
+                        "role": "user",
+                        "parts": [{"text": text}],
+                    }
+                ],
+                "turnComplete": True,
+            }
+        }
+        try:
+            await self.gemini_ws.send(json.dumps(msg, ensure_ascii=False))
+        except Exception as exc:
+            log.warning("Failed sending text prompt to Gemini: %s", exc)
+
+    async def _gemini_recv_loop(self):
+        assert self.gemini_ws is not None
+        try:
+            async for raw in self.gemini_ws:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="ignore")
+                data = json.loads(raw)
+
+                if "setupComplete" in data:
+                    log.info("Gemini Live session READY!")
+                    await self.send_esp_json({"type": "ready"})
+                    continue
+
+                tool_call = data.get("toolCall")
+                if tool_call:
+                    asyncio.create_task(self._handle_tool_calls(tool_call.get("functionCalls", [])))
+                    continue
+
+                server_content = data.get("serverContent")
+                if not server_content:
+                    continue
+
+                if server_content.get("interrupted"):
+                    log.info("Gemini confirmed interruption")
+                    self.drop_until = 0.0
+                    self.clear_outbound_audio()
+                    await self.send_esp_json({"type": "interrupted"})
+                    continue
+
+                model_turn = server_content.get("modelTurn")
+                if model_turn:
+                    now = asyncio.get_running_loop().time()
+                    for part in model_turn.get("parts", []):
+                        inline = part.get("inlineData")
+                        if inline and inline.get("mimeType", "").startswith("audio/pcm"):
+                            if now < self.drop_until:
+                                continue
+                            pcm_24k = base64.b64decode(inline["data"])
+                            pcm_16k = resample_pcm16_24k_to_16k(pcm_24k)
+                            # ใส่เข้าคิวทีละ 640 bytes (20ms) ให้ _esp_audio_sender_loop ป้อนตามเวลาจริง
+                            for offset in range(0, len(pcm_16k), ESP_FRAME_BYTES):
+                                chunk = pcm_16k[offset : offset + ESP_FRAME_BYTES]
+                                if len(chunk) > 0:
+                                    self.outbound_audio.put_nowait(chunk)
+
+                if server_content.get("turnComplete"):
+                    self.drop_until = 0.0
+                    self.outbound_audio.put_nowait(None)
+
+        except asyncio.CancelledError:
+            raise
+        except websockets.exceptions.ConnectionClosed as exc:
+            log.warning("Gemini WebSocket closed: code=%s reason=%s", exc.code, exc.reason)
+            await self.send_esp_json(
+                {"type": "error", "message": f"Gemini Closed ({exc.code})"}
+            )
+        except Exception as exc:
+            log.exception("Unexpected error in Gemini receive loop: %s", exc)
+            await self.send_esp_json({"type": "error", "message": "Gemini Stream Error"})
+
+    async def _handle_tool_calls(self, function_calls: list):
+        if not self.gemini_ws or not function_calls:
+            return
+        responses = []
+        for fc in function_calls:
+            fc_id = fc.get("id", "")
+            name = fc.get("name", "")
+            args = fc.get("args") or {}
+            log.info("Gemini tool call: %s(%s)", name, args)
+
+            if name == "get_system_status":
+                result = await self.request_esp_rpc({"type": "get_status"})
+            elif name == "set_speaker_volume":
+                vol = int(args.get("volume", 75))
+                result = await self.request_esp_rpc({"type": "set_volume", "volume": vol})
+            else:
+                result = {"error": f"Unknown tool: {name}"}
+
+            responses.append(
+                {
+                    "id": fc_id,
+                    "name": name,
+                    "response": result,
+                }
+            )
+
+        try:
+            await self.gemini_ws.send(
+                json.dumps({"toolResponse": {"functionResponses": responses}}, ensure_ascii=False)
+            )
+            log.info("Sent toolResponse to Gemini (%d calls)", len(responses))
+        except Exception as exc:
+            log.warning("Failed sending toolResponse to Gemini: %s", exc)
+
+
+async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+    esp_ws = web.WebSocketResponse(heartbeat=20.0)
+    await esp_ws.prepare(request)
+    peer = request.remote
+    log.info("ESP32 connected from %s", peer)
+
+    session = GeminiBridgeSession(esp_ws)
+    try:
+        async for msg in esp_ws:
+            if msg.type == WSMsgType.BINARY:
+                await session.forward_audio_to_gemini(msg.data)
+            elif msg.type == WSMsgType.TEXT:
+                try:
+                    payload = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    continue
+                mtype = payload.get("type")
+                if mtype == "config":
+                    await session.start_gemini(payload)
+                elif mtype == "interrupt":
+                    await session.handle_barge_in()
+                elif mtype == "text_prompt":
+                    await session.send_text_prompt(payload.get("text", ""))
+                elif mtype == "status_report":
+                    session.resolve_esp_rpc(payload.get("req_id", ""), payload.get("data") or {})
+                elif mtype == "ping":
+                    await session.send_esp_json({"type": "pong"})
+            elif msg.type == WSMsgType.ERROR:
+                log.warning("ESP32 WS error: %s", esp_ws.exception())
+    finally:
+        await session.stop_gemini()
+        log.info("ESP32 disconnected (%s)", peer)
+
+    return esp_ws
+
+
+async def ota_handler(request: web.Request) -> web.StreamResponse:
+    filename = request.match_info["filename"]
+    # ป้องกัน path traversal
+    safe_name = Path(filename).name
+    target = OTA_DIR / safe_name
+    if not target.is_file():
+        return web.Response(status=404, text=f"OTA file not found: {safe_name}")
+    log.info("Serving OTA firmware: %s (%d bytes)", safe_name, target.stat().st_size)
+    return web.FileResponse(path=target)
+
+
+async def health_handler(_request: web.Request) -> web.Response:
+    ota_files = sorted(p.name for p in OTA_DIR.glob("*.bin"))
+    return web.json_response(
+        {
+            "status": "ok",
+            "lan_ip": get_lan_ip(),
+            "ws_url": f"ws://{get_lan_ip()}:{BRIDGE_PORT}/ws",
+            "ota_files": ota_files,
+            "default_model": DEFAULT_GEMINI_MODEL,
+            "has_env_api_key": bool(DEFAULT_GEMINI_API_KEY),
+        }
+    )
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/ota/{filename}", ota_handler)
+    app.router.add_get("/health", health_handler)
+    return app
+
+
+def main():
+    lan_ip = get_lan_ip()
+    log.info("=========================================================")
+    log.info(" Xiaozhi Gemini AI Bridge & OTA Server")
+    log.info(" WebSocket URL : ws://%s:%d/ws", lan_ip, BRIDGE_PORT)
+    log.info(" HTTP OTA URL  : http://%s:%d/ota/firmware.bin", lan_ip, BRIDGE_PORT)
+    log.info(" Health Check  : http://%s:%d/health", lan_ip, BRIDGE_PORT)
+    log.info("=========================================================")
+    web.run_app(create_app(), host=BRIDGE_HOST, port=BRIDGE_PORT, print=None)
+
+
+if __name__ == "__main__":
+    main()
