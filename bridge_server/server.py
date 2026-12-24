@@ -348,6 +348,8 @@ class GeminiBridgeSession:
         self.voice_fx = VoiceFXProcessor("normal")
         self.ai_speaking: bool = False
         self.drop_until: float = 0.0
+        self.last_cfg: Optional[dict] = None
+        self.reconnect_attempts: int = 0
         self.closed = False
 
     async def request_esp_rpc(self, payload: dict, timeout: float = 1.8) -> dict:
@@ -435,15 +437,20 @@ class GeminiBridgeSession:
             await self.esp_ws.send_str(json.dumps(payload, ensure_ascii=False))
 
     async def start_gemini(self, cfg: dict):
+        self.last_cfg = dict(cfg)
+        self.reconnect_attempts = 0
         await self.stop_gemini()
+        await self._connect_gemini_once()
 
+    async def _connect_gemini_once(self) -> bool:
+        cfg = self.last_cfg or {}
         api_key = (cfg.get("api_key") or "").strip() or DEFAULT_GEMINI_API_KEY
         if not api_key:
             log.error("Missing Gemini API Key (not set on ESP32 nor in .env)")
             await self.send_esp_json(
                 {"type": "error", "message": "Missing Gemini API Key"}
             )
-            return
+            return False
 
         model = (cfg.get("model") or DEFAULT_GEMINI_MODEL).strip()
         if not model.startswith("models/"):
@@ -471,10 +478,7 @@ class GeminiBridgeSession:
             )
         except Exception as exc:
             log.error("Failed to connect to Gemini Live API: %s", exc)
-            await self.send_esp_json(
-                {"type": "error", "message": "Gemini Connect Failed"}
-            )
-            return
+            return False
 
         gen_cfg = {
             "responseModalities": ["AUDIO"],
@@ -616,8 +620,44 @@ class GeminiBridgeSession:
         }
         await self.gemini_ws.send(json.dumps(setup_msg))
         self.clear_outbound_audio()
-        self.sender_task = asyncio.create_task(self._esp_audio_sender_loop())
+        if not self.sender_task or self.sender_task.done():
+            self.sender_task = asyncio.create_task(self._esp_audio_sender_loop())
         self.gemini_task = asyncio.create_task(self._gemini_recv_loop())
+        return True
+
+    async def _auto_reconnect_gemini(self, reason_str: str):
+        """ต่อ Gemini Live API ใหม่อัตโนมัติแบบไร้รอยต่อเมื่อเซสชันหมดอายุ (เช่น code 1008)"""
+        if self.closed or self.esp_ws.closed or not self.last_cfg:
+            return
+        self.ai_speaking = False
+        self.clear_outbound_audio()
+        if self.gemini_ws:
+            try:
+                await self.gemini_ws.close()
+            except Exception:
+                pass
+            self.gemini_ws = None
+
+        while not self.closed and not self.esp_ws.closed:
+            self.reconnect_attempts += 1
+            wait_sec = min(10.0, 1.0 * self.reconnect_attempts)
+            log.info(
+                "Auto-reconnecting Gemini Live API (attempt %d, wait %.1fs) after: %s",
+                self.reconnect_attempts,
+                wait_sec,
+                reason_str,
+            )
+            # แจ้ง error บนจอเฉพาะถ้าลองต่อซ้ำเกิน 4 ครั้งแล้วยังไม่ติด (เช่น API Key ผิด)
+            if self.reconnect_attempts >= 4:
+                await self.send_esp_json(
+                    {"type": "error", "message": f"Reconnecting ({reason_str})"}
+                )
+            await asyncio.sleep(wait_sec)
+            if self.closed or self.esp_ws.closed:
+                return
+            ok = await self._connect_gemini_once()
+            if ok:
+                return
 
     async def stop_gemini(self):
         self.clear_outbound_audio()
@@ -706,6 +746,7 @@ class GeminiBridgeSession:
                 data = json.loads(raw)
 
                 if "setupComplete" in data:
+                    self.reconnect_attempts = 0
                     log.info("Gemini Live session READY!")
                     await self.send_esp_json({"type": "ready"})
                     continue
@@ -752,12 +793,12 @@ class GeminiBridgeSession:
             raise
         except websockets.exceptions.ConnectionClosed as exc:
             log.warning("Gemini WebSocket closed: code=%s reason=%s", exc.code, exc.reason)
-            await self.send_esp_json(
-                {"type": "error", "message": f"Gemini Closed ({exc.code})"}
-            )
+            if not self.closed and not self.esp_ws.closed:
+                asyncio.create_task(self._auto_reconnect_gemini(f"code={exc.code}"))
         except Exception as exc:
             log.exception("Unexpected error in Gemini receive loop: %s", exc)
-            await self.send_esp_json({"type": "error", "message": "Gemini Stream Error"})
+            if not self.closed and not self.esp_ws.closed:
+                asyncio.create_task(self._auto_reconnect_gemini("stream_error"))
 
     async def _handle_tool_calls(self, function_calls: list):
         if not self.gemini_ws or not function_calls:
@@ -853,6 +894,7 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
             elif msg.type == WSMsgType.ERROR:
                 log.warning("ESP32 WS error: %s", esp_ws.exception())
     finally:
+        session.closed = True
         await session.stop_gemini()
         ACTIVE_ESP_COUNT = max(0, ACTIVE_ESP_COUNT - 1)
         await broadcast_ui({"type": "esp_status", "esp_connected": ACTIVE_ESP_COUNT > 0})
