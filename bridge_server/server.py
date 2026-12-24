@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -50,14 +51,13 @@ GEMINI_LIVE_WS_BASE = (
 ESP_FRAME_BYTES = 1920  # 60ms @ 16kHz, 16-bit mono (ลดจำนวนแพ็กเก็ต TLS บน Cloud 3 เท่า เสียงลื่นไม่ขาด)
 
 
-def resample_pcm16_24k_to_16k(pcm_24k: bytes) -> bytes:
+def resample_pcm16_24k_to_16k(pcm_24k: bytes, step: float = 1.5) -> array.array:
     """
-    แปลงเสียง 16-bit signed little-endian mono จาก 24kHz -> 16kHz (อัตราส่วน 3:2)
+    แปลงเสียง 16-bit signed little-endian mono จาก 24kHz -> 16kHz (step=1.5 ปกติ, step>1.5 เสียงสูง/เด็ก)
     ใช้ linear interpolation แบบ pure Python ไม่ต้องพึ่ง numpy/scipy
     """
     if len(pcm_24k) < 4:
-        return b""
-    # ตัดให้เป็นจำนวน sample เต็ม (2 bytes ต่อ sample)
+        return array.array("h")
     usable = len(pcm_24k) & ~1
     src = array.array("h")
     src.frombytes(pcm_24k[:usable])
@@ -65,14 +65,16 @@ def resample_pcm16_24k_to_16k(pcm_24k: bytes) -> bytes:
         src.byteswap()
 
     n_in = len(src)
-    n_out = (n_in * 2) // 3
+    n_out = int(n_in / step)
     if n_out <= 0:
-        return b""
+        return array.array("h")
 
     dst = array.array("h", [0] * n_out)
     for i in range(n_out):
-        pos = i * 1.5
+        pos = i * step
         idx = int(pos)
+        if idx >= n_in:
+            break
         frac = pos - idx
         s0 = src[idx]
         s1 = src[idx + 1] if (idx + 1) < n_in else s0
@@ -82,10 +84,71 @@ def resample_pcm16_24k_to_16k(pcm_24k: bytes) -> bytes:
         elif val < -32768:
             val = -32768
         dst[i] = val
+    return dst
 
-    if sys.byteorder != "little":
-        dst.byteswap()
-    return dst.tobytes()
+
+class VoiceFXProcessor:
+    """Real-time Audio DSP (normal / child / robot / cute_robot) พร้อมรักษาเฟสต่อเนื่องระหว่างเฟรม"""
+
+    VALID_MODES = ("normal", "child", "robot", "cute_robot")
+
+    def __init__(self, mode: str = "normal"):
+        self.mode = mode if mode in self.VALID_MODES else "normal"
+        self._phase = 0.0
+        self._echo_len = 224  # 14ms @ 16kHz สำหรับเสียงก้องโลหะแบบหุ่นยนต์
+        self._echo_buf = array.array("h", [0] * self._echo_len)
+        self._echo_idx = 0
+
+    def set_mode(self, mode: str):
+        self.mode = mode if mode in self.VALID_MODES else "normal"
+
+    def process_24k_to_16k_bytes(self, pcm_24k: bytes) -> bytes:
+        if self.mode == "child":
+            # ดันโทนเสียงขึ้น ~+21% (น่ารักสดใสเหมือนเด็ก/การ์ตูน)
+            samples = resample_pcm16_24k_to_16k(pcm_24k, step=1.82)
+        elif self.mode == "cute_robot":
+            # โทนเสียงเด็ก + Ring Modulation เบาๆ แบบหุ่นยนต์จิ๋ว
+            samples = resample_pcm16_24k_to_16k(pcm_24k, step=1.78)
+            phase_inc = 2.0 * math.pi * 92.0 / 16000.0
+            ph = self._phase
+            for i in range(len(samples)):
+                mod = 0.72 + 0.28 * math.sin(ph)
+                val = int(samples[i] * mod)
+                if val > 32767:
+                    val = 32767
+                elif val < -32768:
+                    val = -32768
+                samples[i] = val
+                ph += phase_inc
+            self._phase = ph % (2.0 * math.pi)
+        elif self.mode == "robot":
+            # หุ่นยนต์ไซไฟ: Ring Modulation 65Hz + Metallic Comb Echo 14ms
+            samples = resample_pcm16_24k_to_16k(pcm_24k, step=1.5)
+            phase_inc = 2.0 * math.pi * 65.0 / 16000.0
+            ph = self._phase
+            ebuf = self._echo_buf
+            eidx = self._echo_idx
+            elen = self._echo_len
+            for i in range(len(samples)):
+                mod = 0.52 + 0.48 * math.sin(ph)
+                wet = samples[i] * mod + 0.30 * ebuf[eidx]
+                val = int(wet)
+                if val > 32767:
+                    val = 32767
+                elif val < -32768:
+                    val = -32768
+                ebuf[eidx] = val
+                samples[i] = val
+                eidx = (eidx + 1) % elen
+                ph += phase_inc
+            self._phase = ph % (2.0 * math.pi)
+            self._echo_idx = eidx
+        else:
+            samples = resample_pcm16_24k_to_16k(pcm_24k, step=1.5)
+
+        if sys.byteorder != "little":
+            samples.byteswap()
+        return samples.tobytes()
 
 
 def get_lan_ip() -> str:
@@ -108,6 +171,7 @@ class GeminiBridgeSession:
         self.outbound_audio: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
         self.pending_requests: dict[str, asyncio.Future] = {}
         self.req_seq: int = 0
+        self.voice_fx = VoiceFXProcessor("normal")
         self.ai_speaking: bool = False
         self.drop_until: float = 0.0
         self.closed = False
@@ -214,13 +278,15 @@ class GeminiBridgeSession:
             model_path = model
 
         voice = (cfg.get("voice") or "Aoede").strip()
+        fx_mode = (cfg.get("voice_fx") or "normal").strip()
+        self.voice_fx.set_mode(fx_mode)
         system_prompt = (
             cfg.get("system_prompt")
             or "คุณคือเสี่ยวจื้อ (Xiaozhi) หุ่นยนต์ AI ผู้ช่วยภาษาไทย ตอบทันที สั้น กระชับ ตรงประเด็น ไม่เกริ่นนำยาว และพูดโต้ตอบได้ทันทีเมื่อถูกพูดแทรก"
         )
 
         url = f"{GEMINI_LIVE_WS_BASE}?key={api_key}"
-        log.info("Connecting to Gemini Live API (%s, voice=%s)...", model_path, voice)
+        log.info("Connecting to Gemini Live API (%s, voice=%s, fx=%s)...", model_path, voice, self.voice_fx.mode)
 
         try:
             self.gemini_ws = await websockets.connect(
@@ -267,7 +333,7 @@ class GeminiBridgeSession:
                         {
                             "text": (
                                 system_prompt
-                                + "\n\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC และหากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume"
+                                + "\n\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC หากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume และหากผู้ใช้สั่งเปลี่ยนโทนเสียง (เช่น เสียงเด็ก เสียงหุ่นยนต์ หุ่นยนต์จิ๋ว หรือเสียงปกติ) ให้เรียก set_voice_fx"
                             )
                         }
                     ]
@@ -295,6 +361,20 @@ class GeminiBridgeSession:
                                         }
                                     },
                                     "required": ["volume"],
+                                },
+                            },
+                            {
+                                "name": "set_voice_fx",
+                                "description": "เปลี่ยนโทนเสียง/เอฟเฟกต์เสียงพูดของหุ่นยนต์แบบเรียลไทม์",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "mode": {
+                                            "type": "STRING",
+                                            "description": "โหมดเสียง: normal (ปกติ), child (เสียงเด็กน่ารัก), robot (เสียงหุ่นยนต์), cute_robot (หุ่นยนต์จิ๋วเสียงเด็ก)",
+                                        }
+                                    },
+                                    "required": ["mode"],
                                 },
                             },
                         ]
@@ -425,7 +505,7 @@ class GeminiBridgeSession:
                                 continue
                             self.ai_speaking = True
                             pcm_24k = base64.b64decode(inline["data"])
-                            pcm_16k = resample_pcm16_24k_to_16k(pcm_24k)
+                            pcm_16k = self.voice_fx.process_24k_to_16k_bytes(pcm_24k)
                             # ใส่เข้าคิวทีละ 1920 bytes (60ms) ให้ _esp_audio_sender_loop ป้อนตามเวลาจริง
                             for offset in range(0, len(pcm_16k), ESP_FRAME_BYTES):
                                 chunk = pcm_16k[offset : offset + ESP_FRAME_BYTES]
@@ -462,6 +542,11 @@ class GeminiBridgeSession:
             elif name == "set_speaker_volume":
                 vol = int(args.get("volume", 75))
                 result = await self.request_esp_rpc({"type": "set_volume", "volume": vol})
+            elif name == "set_voice_fx":
+                mode = str(args.get("mode", "normal")).strip()
+                self.voice_fx.set_mode(mode)
+                result = await self.request_esp_rpc({"type": "set_voice_fx", "voice_fx": self.voice_fx.mode})
+                result["active_mode"] = self.voice_fx.mode
             else:
                 result = {"error": f"Unknown tool: {name}"}
 

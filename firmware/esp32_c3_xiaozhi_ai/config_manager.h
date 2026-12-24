@@ -17,6 +17,7 @@ struct AppConfig {
   String geminiApiKey;
   String geminiModel;
   String geminiVoice;
+  String voiceEffect;         // normal | child | robot | cute_robot
   String systemPrompt;
 
   // Audio & Hands-Free / Barge-in Settings
@@ -50,6 +51,7 @@ public:
     cfg.geminiApiKey     = prefs_.getString("gem_key", "");
     cfg.geminiModel      = prefs_.getString("gem_model", "gemini-2.5-flash-native-audio-preview-12-2025");
     cfg.geminiVoice      = prefs_.getString("gem_voice", "Aoede");
+    cfg.voiceEffect      = prefs_.getString("voice_fx", "normal");
     cfg.systemPrompt     = prefs_.getString(
       "sys_prompt",
       "คุณคือเสี่ยวจื้อ (Xiaozhi) ผู้ช่วย AI อัจฉริยะที่น่ารักและเป็นกันเอง พูดคุยภาษาไทยเป็นธรรมชาติ กระชับ ชัดเจน และตอบโต้ได้ทันทีเมื่อถูกพูดแทรก"
@@ -75,6 +77,7 @@ public:
     prefs_.putString("gem_key", cfg.geminiApiKey);
     prefs_.putString("gem_model", cfg.geminiModel);
     prefs_.putString("gem_voice", cfg.geminiVoice);
+    prefs_.putString("voice_fx", cfg.voiceEffect);
     prefs_.putString("sys_prompt", cfg.systemPrompt);
 
     prefs_.putUChar("spk_vol", cfg.speakerVolume);

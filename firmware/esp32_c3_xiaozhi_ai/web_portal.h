@@ -136,6 +136,14 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <option value="Zephyr">Zephyr (สดใส เป็นกันเอง)</option>
     </select>
 
+    <label>🎭 โทนเสียง / เอฟเฟกต์ (Voice FX)</label>
+    <select id="voiceEffect">
+      <option value="normal">ปกติ (เสียงธรรมชาติจาก Gemini)</option>
+      <option value="child">เสียงเด็กน่ารัก (โทนแหลมสดใส)</option>
+      <option value="robot">เสียงหุ่นยนต์ (Sci-Fi Robot)</option>
+      <option value="cute_robot">หุ่นยนต์จิ๋วเสียงเด็ก (Cute Robot)</option>
+    </select>
+
     <label>บุคลิก / คำสั่งระบบ (System Prompt)</label>
     <textarea id="systemPrompt"></textarea>
 
@@ -240,7 +248,7 @@ async function loadStatus(fillInputs=false){
     $('stI2c').textContent=d.i2cDevices||'-';
 
     if(fillInputs){
-      ['wifiSsid','bridgeHost','bridgePort','geminiModel','geminiVoice','systemPrompt','otaUrl'].forEach(k=>{
+      ['wifiSsid','bridgeHost','bridgePort','geminiModel','geminiVoice','voiceEffect','systemPrompt','otaUrl'].forEach(k=>{
         if(d[k]!==undefined) $(k).value=d[k];
       });
       if(d.hasApiKey) $('geminiApiKey').placeholder='(บันทึก API Key ไว้แล้ว — พิมพ์ใหม่หากต้องการเปลี่ยน)';
@@ -296,6 +304,7 @@ async function saveConfig(rebootAfter){
     geminiApiKey:$('geminiApiKey').value.trim(),
     geminiModel:$('geminiModel').value.trim(),
     geminiVoice:$('geminiVoice').value,
+    voiceEffect:$('voiceEffect').value,
     systemPrompt:$('systemPrompt').value,
     speakerVolume:parseInt($('speakerVolume').value,10),
     micGain:parseInt($('micGain').value,10),
@@ -503,6 +512,7 @@ private:
       doc["hasApiKey"]        = cfgMgr_.cfg.geminiApiKey.length() > 0;
       doc["geminiModel"]      = cfgMgr_.cfg.geminiModel;
       doc["geminiVoice"]      = cfgMgr_.cfg.geminiVoice;
+      doc["voiceEffect"]      = cfgMgr_.cfg.voiceEffect;
       doc["systemPrompt"]     = cfgMgr_.cfg.systemPrompt;
 
       doc["speakerVolume"]    = cfgMgr_.cfg.speakerVolume;
@@ -541,6 +551,7 @@ private:
       }
       if (doc["geminiModel"].is<const char*>())  cfgMgr_.cfg.geminiModel = doc["geminiModel"].as<String>();
       if (doc["geminiVoice"].is<const char*>())  cfgMgr_.cfg.geminiVoice = doc["geminiVoice"].as<String>();
+      if (doc["voiceEffect"].is<const char*>())  cfgMgr_.cfg.voiceEffect = doc["voiceEffect"].as<String>();
       if (doc["systemPrompt"].is<const char*>()) cfgMgr_.cfg.systemPrompt = doc["systemPrompt"].as<String>();
 
       if (doc["speakerVolume"].is<int>())    cfgMgr_.cfg.speakerVolume = constrain(doc["speakerVolume"].as<int>(), 0, 100);

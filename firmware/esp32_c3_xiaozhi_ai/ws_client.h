@@ -19,6 +19,7 @@ public:
   std::function<void(bool connected)> onConnectionChanged;
   std::function<void(JsonObject out)> onStatusRequested;
   std::function<uint8_t(int volume)> onSetVolumeRequested;
+  std::function<String(const String& fx)> onSetVoiceFxRequested;
 
   void begin(const AppConfig& cfg) {
     cfg_ = &cfg;
@@ -108,6 +109,7 @@ public:
     doc["api_key"]       = cfg_->geminiApiKey;
     doc["model"]         = cfg_->geminiModel;
     doc["voice"]         = cfg_->geminiVoice;
+    doc["voice_fx"]      = cfg_->voiceEffect;
     doc["system_prompt"] = cfg_->systemPrompt;
     doc["sample_rate"]   = AUDIO_SAMPLE_RATE;
 
@@ -199,6 +201,19 @@ private:
       JsonObject data = resp["data"].to<JsonObject>();
       data["ok"] = true;
       data["speaker_volume"] = applied;
+      String out;
+      serializeJson(resp, out);
+      ws_.sendTXT(out);
+    } else if (strcmp(msgType, "set_voice_fx") == 0) {
+      String reqId = doc["req_id"] | "";
+      String fx = doc["voice_fx"] | "normal";
+      String applied = onSetVoiceFxRequested ? onSetVoiceFxRequested(fx) : fx;
+      JsonDocument resp;
+      resp["type"] = "status_report";
+      resp["req_id"] = reqId;
+      JsonObject data = resp["data"].to<JsonObject>();
+      data["ok"] = true;
+      data["voice_fx"] = applied;
       String out;
       serializeJson(resp, out);
       ws_.sendTXT(out);

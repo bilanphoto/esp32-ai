@@ -279,6 +279,17 @@ void setup() {
     return v;
   };
 
+  bridge.onSetVoiceFxRequested = [](const String& fx) -> String {
+    String clean = fx;
+    if (clean != "normal" && clean != "child" && clean != "robot" && clean != "cute_robot") {
+      clean = "normal";
+    }
+    cfgMgr.cfg.voiceEffect = clean;
+    cfgMgr.save();
+    Serial.printf("[AI Tool] Voice FX set to %s\n", clean.c_str());
+    return clean;
+  };
+
   // 8. Connect WiFi or launch Captive Portal AP
   WiFi.setAutoReconnect(true);
   if (portal.beginWiFiOrAP()) {
