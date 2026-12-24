@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>🤖 Xiaozhi AI — Live Screen</title>
+<title>🤖 Bilan AI</title>
 <style>
   :root{
     --bg:#0b0f17;--panel:#131a26;--card:#172030;--border:#263248;
@@ -49,11 +49,12 @@
 <header>
   <div class="brand">
     <span style="font-size:1.4rem">🤖</span>
-    <h1>Xiaozhi AI — Live Screen</h1>
+    <h1>Bilan AI</h1>
   </div>
   <div class="pills">
     <span id="uiStatus" class="pill bad">🔴 กำลังเชื่อมต่อ...</span>
     <span id="espStatus" class="pill">บอร์ด: รอสถานะ</span>
+    <button id="autoOpenBtn" onclick="toggleAutoOpen()">⚡ เปิดลิงก์อัตโนมัติ: เปิด</button>
     <button onclick="clearCards()">🗑️ ล้างหน้าจอ</button>
   </div>
 </header>
@@ -81,6 +82,29 @@ const uiStatus = document.getElementById('uiStatus');
 const espStatus = document.getElementById('espStatus');
 let ws = null;
 let cards = [];
+let autoOpen = localStorage.getItem('bilan_auto_open') !== '0';
+
+function updateAutoOpenBtn(){
+  const btn = document.getElementById('autoOpenBtn');
+  btn.textContent = autoOpen ? '⚡ เปิดลิงก์อัตโนมัติ: เปิด' : '⚡ เปิดลิงก์อัตโนมัติ: ปิด';
+  btn.style.borderColor = autoOpen ? '#10b981' : '';
+  btn.style.color = autoOpen ? '#6ee7b7' : '';
+}
+
+function toggleAutoOpen(){
+  autoOpen = !autoOpen;
+  localStorage.setItem('bilan_auto_open', autoOpen ? '1' : '0');
+  updateAutoOpenBtn();
+  showToast(autoOpen ? '⚡ เปิดโหมดเด้งเปิดลิงก์อัตโนมัติแล้ว' : 'ปิดโหมดเปิดลิงก์อัตโนมัติแล้ว');
+}
+
+function tryAutoOpenUrl(url){
+  if(!autoOpen || !url) return;
+  const win = window.open(url, '_blank', 'noopener');
+  if(!win){
+    showToast('⚠️ เบราว์เซอร์บล็อก Pop-up — กดอนุญาต Pop-up ที่แถบ URL ด้านบน 1 ครั้งเพื่อให้เปิดอัตโนมัติครับ');
+  }
+}
 
 function showToast(msg){
   const t = document.getElementById('toast');
@@ -112,7 +136,7 @@ function renderCards(){
             <span class="tag ${esc(type)}">${tagLabel}</span>
             <span>${esc(c.time_th || '')}</span>
           </div>
-          <h3 class="card-title">${esc(c.title || 'ข้อมูลจาก Xiaozhi')}</h3>
+          <h3 class="card-title">${esc(c.title || 'ข้อมูลจาก Bilan AI')}</h3>
           ${c.content ? `<p class="card-text">${esc(c.content)}</p>` : ''}
           <div class="card-actions">
             ${linkBtn}
@@ -162,6 +186,9 @@ function connectWS(){
         if(cards.length > 50) cards.pop();
         renderCards();
         showToast('📩 รับข้อมูลใหม่: ' + (msg.card.title || 'จากบอร์ด'));
+        if(msg.card && msg.card.url){
+          tryAutoOpenUrl(msg.card.url);
+        }
       } else if(msg.type === 'clear'){
         cards = [];
         renderCards();
@@ -177,6 +204,7 @@ function updateEspBadge(online){
   espStatus.textContent = online ? '🤖 บอร์ดออนไลน์' : '🤖 บอร์ดออฟไลน์';
 }
 
+updateAutoOpenBtn();
 connectWS();
 </script>
 </body>
