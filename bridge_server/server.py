@@ -12,6 +12,7 @@ Xiaozhi Gemini AI — Python Bridge & OTA Server
 import array
 import asyncio
 import base64
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
@@ -149,6 +150,26 @@ class VoiceFXProcessor:
         if sys.byteorder != "little":
             samples.byteswap()
         return samples.tobytes()
+
+
+THAI_TZ = timezone(timedelta(hours=7))
+THAI_DAYS = ("วันจันทร์", "วันอังคาร", "วันพุธ", "วันพฤหัสบดี", "วันศุกร์", "วันเสาร์", "วันอาทิตย์")
+THAI_MONTHS = (
+    "", "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+    "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
+)
+
+
+def get_thai_datetime_info() -> dict:
+    now = datetime.now(THAI_TZ)
+    return {
+        "timezone": "Asia/Bangkok (UTC+7)",
+        "date_iso": now.strftime("%Y-%m-%d"),
+        "thai_date": f"{THAI_DAYS[now.weekday()]}ที่ {now.day} {THAI_MONTHS[now.month]} พ.ศ. {now.year + 543}",
+        "time_24h": now.strftime("%H:%M:%S"),
+        "hour": now.hour,
+        "minute": now.minute,
+    }
 
 
 def get_lan_ip() -> str:
@@ -333,7 +354,8 @@ class GeminiBridgeSession:
                         {
                             "text": (
                                 system_prompt
-                                + "\n\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC หากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume และหากผู้ใช้สั่งเปลี่ยนโทนเสียง (เช่น เสียงเด็ก เสียงหุ่นยนต์ หุ่นยนต์จิ๋ว หรือเสียงปกติ) ให้เรียก set_voice_fx"
+                                + "\n\nหากผู้ใช้ถามเรื่องเวลา วันที่ หรือวันอะไร ให้เรียกเครื่องมือ get_current_time เสมอแล้วตอบตามเวลาประเทศไทย (UTC+7) ห้ามเดาเวลาเอง"
+                                + "\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC หากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume และหากผู้ใช้สั่งเปลี่ยนโทนเสียง (เช่น เสียงเด็ก เสียงหุ่นยนต์ หุ่นยนต์จิ๋ว หรือเสียงปกติ) ให้เรียก set_voice_fx"
                             )
                         }
                     ]
@@ -341,6 +363,14 @@ class GeminiBridgeSession:
                 "tools": [
                     {
                         "functionDeclarations": [
+                            {
+                                "name": "get_current_time",
+                                "description": "ดึงวันและเวลาปัจจุบันของประเทศไทย (Asia/Bangkok, UTC+7) อย่างแม่นยำ",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {},
+                                },
+                            },
                             {
                                 "name": "get_system_status",
                                 "description": "ตรวจสอบสถานะระบบจริงของบอร์ด ESP32-C3 เช่น เปอร์เซ็นต์และแรงดันแบตเตอรี่ อุณหภูมิชิป สัญญาณ WiFi ไอพี RAM ที่เหลือ เวลาเปิดเครื่อง ระดับเสียง และอุปกรณ์ I2C",
@@ -537,7 +567,9 @@ class GeminiBridgeSession:
             args = fc.get("args") or {}
             log.info("Gemini tool call: %s(%s)", name, args)
 
-            if name == "get_system_status":
+            if name == "get_current_time":
+                result = get_thai_datetime_info()
+            elif name == "get_system_status":
                 result = await self.request_esp_rpc({"type": "get_status"})
             elif name == "set_speaker_volume":
                 vol = int(args.get("volume", 75))
