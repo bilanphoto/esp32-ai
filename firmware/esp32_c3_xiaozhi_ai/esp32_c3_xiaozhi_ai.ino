@@ -26,6 +26,7 @@
 #include "config_manager.h"
 #include "es8311_driver.h"
 #include "system_monitor.h"
+#include "alarm_manager.h"
 #include "oled_ui.h"
 #include "web_portal.h"
 #include "ws_client.h"
@@ -36,8 +37,9 @@
 ConfigManager  cfgMgr;
 ES8311Audio    audio;
 SystemMonitor  sysMon;
+AlarmManager   alarmMgr;
 OledUI         oled;
-WebPortal      portal(cfgMgr, audio, oled);
+WebPortal      portal(cfgMgr, audio, oled, alarmMgr);
 BridgeWSClient bridge;
 
 // Runtime State
@@ -96,15 +98,23 @@ void handleBootButton() {
     }
   } else if (!pressed && btnWasPressed) {
     if (!btnLongTriggered && (now - btnPressStartMs > 60)) {
-      // กดสั้นสลับ Mute / Unmute ไมโครโฟน
-      isMuted = !isMuted;
-      if (isMuted) {
+      // ถ้านาฬิกาปลุกกำลังดังอยู่ กดสั้น = ปิดเสียงปลุกทันที!
+      if (alarmMgr.isRinging()) {
+        alarmMgr.stopRinging();
         audio.flushSpeaker();
-        setAppState(AiState::MUTED, "Mic Muted");
-        Serial.println("[BTN] Muted");
+        setAppState(AiState::IDLE);
+        Serial.println("[BTN] Alarm stopped by user");
       } else {
-        setAppState(AiState::IDLE, WiFi.localIP().toString());
-        Serial.println("[BTN] Unmuted");
+        // กดสั้นสลับ Mute / Unmute ไมโครโฟน
+        isMuted = !isMuted;
+        if (isMuted) {
+          audio.flushSpeaker();
+          setAppState(AiState::MUTED, "Mic Muted");
+          Serial.println("[BTN] Muted");
+        } else {
+          setAppState(AiState::IDLE, WiFi.localIP().toString());
+          Serial.println("[BTN] Unmuted");
+        }
       }
     }
     btnWasPressed = false;
@@ -115,7 +125,7 @@ void handleBootButton() {
 // Hands-Free Mic Capture + Adaptive Barge-In (พูดสวนได้ทันที!)
 // ============================================================================
 void processHandsFreeAudio() {
-  if (currentState == AiState::OTA_UPDATING) return;
+  if (currentState == AiState::OTA_UPDATING || alarmMgr.isRinging()) return;
 
   static int16_t micFrame[AUDIO_FRAME_SAMPLES];
   size_t got = audio.readMicFrame(micFrame, AUDIO_FRAME_SAMPLES);
@@ -200,9 +210,10 @@ void setup() {
     digitalWrite(PIN_STATUS_LED, LOW);
   }
 
-  // 1. Load NVS Config & Init System Monitor (Battery ADC / Temp)
+  // 1. Load NVS Config, System Monitor & Alarm Manager
   cfgMgr.begin();
   sysMon.begin();
+  alarmMgr.begin();
 
   // 2. Init Shared I2C Bus (SSD1306 OLED + ES8311 Codec) & Scan Devices
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
@@ -290,9 +301,52 @@ void setup() {
     return clean;
   };
 
+  bridge.onAlarmRpcRequested = [](const String& action, JsonObject req, JsonObject resp) {
+    if (action == "alarm_set") {
+      int h = req["hour"] | 7;
+      int m = req["minute"] | 0;
+      String lbl = req["label"] | "นาฬิกาปลุก";
+      bool rep = req["repeat_daily"] | false;
+      int id = alarmMgr.addAlarm((uint8_t)h, (uint8_t)m, lbl, rep);
+      resp["ok"] = (id >= 0);
+      resp["id"] = id;
+      char hm[8];
+      snprintf(hm, sizeof(hm), "%02d:%02d", h % 24, m % 60);
+      resp["time"] = hm;
+      resp["label"] = lbl;
+      resp["repeat_daily"] = rep;
+    } else if (action == "timer_set") {
+      uint32_t sec = req["seconds"] | 60;
+      String lbl = req["label"] | "ครบเวลาแล้ว";
+      alarmMgr.setTimer(sec, lbl);
+      resp["ok"] = true;
+      resp["seconds"] = sec;
+      resp["label"] = lbl;
+    } else if (action == "alarm_list") {
+      alarmMgr.fillJson(resp);
+    } else if (action == "alarm_delete") {
+      bool all = req["cancel_all"] | false;
+      if (all) {
+        alarmMgr.clearAllAlarms();
+        resp["ok"] = true;
+        resp["cleared_all"] = true;
+      } else {
+        int id = req["id"] | -1;
+        resp["ok"] = alarmMgr.deleteAlarm(id);
+        resp["id"] = id;
+      }
+    } else if (action == "alarm_stop") {
+      alarmMgr.stopRinging();
+      audio.flushSpeaker();
+      setAppState(AiState::IDLE);
+      resp["ok"] = true;
+    }
+  };
+
   // 8. Connect WiFi or launch Captive Portal AP
   WiFi.setAutoReconnect(true);
   if (portal.beginWiFiOrAP()) {
+    alarmMgr.syncNTP();
     setAppState(AiState::CONNECTING, WiFi.localIP().toString());
     bridge.begin(cfgMgr.cfg);
   }
@@ -305,8 +359,23 @@ void loop() {
   handleBootButton();
   portal.loop();
 
+  // ตรวจสอบนาฬิกาปลุก & จับเวลาถอยหลัง (ทำงานได้แม้ WiFi หลุด!)
+  bool shouldChime = false;
+  if (alarmMgr.tick(shouldChime)) {
+    audio.flushSpeaker();
+    setAppState(AiState::ALARM_RINGING, alarmMgr.getCurrentHMString());
+    bridge.sendAlarmTriggered(alarmMgr.getRingingLabel(), alarmMgr.getCurrentHMString());
+  }
+  if (shouldChime) {
+    audio.playAlarmMelody();
+  }
+  if (currentState == AiState::ALARM_RINGING && !alarmMgr.isRinging()) {
+    setAppState(AiState::IDLE);
+  }
+
   if (!portal.isApMode()) {
     if (WiFi.status() == WL_CONNECTED) {
+      alarmMgr.syncNTP();
       bridge.loop();
       processHandsFreeAudio();
 

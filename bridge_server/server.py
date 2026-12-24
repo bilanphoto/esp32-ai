@@ -512,6 +512,7 @@ class GeminiBridgeSession:
                             "text": (
                                 system_prompt
                                 + "\n\nหากผู้ใช้ถามเรื่องเวลา วันที่ หรือวันอะไร ให้เรียกเครื่องมือ get_current_time เสมอแล้วตอบตามเวลาประเทศไทย (UTC+7) ห้ามเดาเวลาเอง"
+                                + "\nหากผู้ใช้สั่งตั้งนาฬิกาปลุก ตั้งจับเวลาถอยหลัง ขอดูรายการนาฬิกาปลุก หรือยกเลิกนาฬิกาปลุก ให้เรียกเครื่องมือ set_alarm, set_timer, list_alarms, หรือ cancel_alarm เสมอ (บันทึกตรงลงในบอร์ด ESP32-C3)"
                                 + "\nหากผู้ใช้ขอให้ค้นหาข้อมูล รูปภาพ ลิงก์ แผนที่ หรือส่งข้อความ/สรุปขึ้นหน้าจอคอม ให้เรียกใช้ search_web_and_show (เมื่อต้องหาข้อมูล/รูป/ลิงก์จากเน็ต) หรือ send_to_screen (เมื่อส่งสรุป ลิงก์ YouTube/Google Maps หรือโน้ตขึ้นหน้าจอ) แล้วบอกผู้ใช้สั้นๆ ว่าส่งขึ้นหน้าจอให้แล้ว"
                                 + "\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC หากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume และหากผู้ใช้สั่งเปลี่ยนโทนเสียง (เช่น เสียงเด็ก เสียงหุ่นยนต์ หุ่นยนต์จิ๋ว หรือเสียงปกติ) ให้เรียก set_voice_fx"
                             )
@@ -527,6 +528,49 @@ class GeminiBridgeSession:
                                 "parameters": {
                                     "type": "OBJECT",
                                     "properties": {},
+                                },
+                            },
+                            {
+                                "name": "set_alarm",
+                                "description": "ตั้งนาฬิกาปลุกบนบอร์ด ESP32-C3 (บันทึกในเครื่อง ปลุกได้แม้เน็ตหลุด)",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "hour": {"type": "INTEGER", "description": "ชั่วโมง 0 ถึง 23 (เช่น 7 โมงเช้า = 7, 1 ทุ่ม = 19)"},
+                                        "minute": {"type": "INTEGER", "description": "นาที 0 ถึง 59"},
+                                        "label": {"type": "STRING", "description": "ป้ายเตือน เช่น ตื่นนอน, กินยา"},
+                                        "repeat_daily": {"type": "BOOLEAN", "description": "true หากให้ปลุกซ้ำทุกวัน, false หากปลุกครั้งเดียว"},
+                                    },
+                                    "required": ["hour", "minute"],
+                                },
+                            },
+                            {
+                                "name": "set_timer",
+                                "description": "ตั้งจับเวลาถอยหลังบนบอร์ด ESP32-C3 เช่น เตือนอีก 5 นาที หรือ 30 วินาที",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "minutes": {"type": "INTEGER", "description": "จำนวนนาที (0 หากระบุเฉพาะวินาที)"},
+                                        "seconds": {"type": "INTEGER", "description": "จำนวนวินาทีเพิ่มเติม (0-59)"},
+                                        "label": {"type": "STRING", "description": "ข้อความเตือนเมื่อครบเวลา"},
+                                    },
+                                    "required": ["minutes"],
+                                },
+                            },
+                            {
+                                "name": "list_alarms",
+                                "description": "ดูรายการนาฬิกาปลุกและจับเวลาถอยหลังทั้งหมดที่ตั้งไว้บนบอร์ด ESP32-C3",
+                                "parameters": {"type": "OBJECT", "properties": {}},
+                            },
+                            {
+                                "name": "cancel_alarm",
+                                "description": "ลบหรือยกเลิกนาฬิกาปลุกบนบอร์ด ESP32-C3",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "id": {"type": "INTEGER", "description": "หมายเลข id ของนาฬิกาปลุกจาก list_alarms"},
+                                        "cancel_all": {"type": "BOOLEAN", "description": "true เพื่อยกเลิกนาฬิกาปลุกทั้งหมด"},
+                                    },
                                 },
                             },
                             {
@@ -812,6 +856,44 @@ class GeminiBridgeSession:
 
             if name == "get_current_time":
                 result = get_thai_datetime_info()
+            elif name == "set_alarm":
+                h = int(args.get("hour", 7)) % 24
+                m = int(args.get("minute", 0)) % 60
+                lbl = str(args.get("label", "นาฬิกาปลุก"))
+                rep = bool(args.get("repeat_daily", False))
+                result = await self.request_esp_rpc(
+                    {"type": "alarm_set", "hour": h, "minute": m, "label": lbl, "repeat_daily": rep}
+                )
+                if result.get("ok"):
+                    await push_screen_card(
+                        title=f"⏰ ตั้งปลุก {h:02d}:{m:02d} น.",
+                        content=f"{lbl} ({'ปลุกซ้ำทุกวัน' if rep else 'ปลุกครั้งเดียว'})",
+                        card_type="note",
+                    )
+            elif name == "set_timer":
+                mins = int(args.get("minutes", 0))
+                secs = int(args.get("seconds", 0))
+                total_sec = max(1, mins * 60 + secs)
+                lbl = str(args.get("label", "ครบเวลาแล้ว"))
+                result = await self.request_esp_rpc(
+                    {"type": "timer_set", "seconds": total_sec, "label": lbl}
+                )
+                if result.get("ok"):
+                    await push_screen_card(
+                        title=f"⏳ จับเวลา {mins} นาที {secs} วินาที",
+                        content=lbl,
+                        card_type="note",
+                    )
+            elif name == "list_alarms":
+                result = await self.request_esp_rpc({"type": "alarm_list"})
+            elif name == "cancel_alarm":
+                result = await self.request_esp_rpc(
+                    {
+                        "type": "alarm_delete",
+                        "id": int(args.get("id", -1)),
+                        "cancel_all": bool(args.get("cancel_all", False)),
+                    }
+                )
             elif name == "search_web_and_show":
                 q = str(args.get("query", "")).strip()
                 want_img = bool(args.get("want_image", False))
@@ -889,6 +971,14 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     await session.send_text_prompt(payload.get("text", ""))
                 elif mtype == "status_report":
                     session.resolve_esp_rpc(payload.get("req_id", ""), payload.get("data") or {})
+                elif mtype == "alarm_triggered":
+                    lbl = payload.get("label", "นาฬิกาปลุก")
+                    tm = payload.get("time", "")
+                    await push_screen_card(
+                        title=f"🔔 ถึงเวลาปลุกแล้ว! ({tm})",
+                        content=f"{lbl} — กดปุ่ม BOOT บนบอร์ดเพื่อปิดเสียงปลุก",
+                        card_type="note",
+                    )
                 elif mtype == "ping":
                     await session.send_esp_json({"type": "pong"})
             elif msg.type == WSMsgType.ERROR:

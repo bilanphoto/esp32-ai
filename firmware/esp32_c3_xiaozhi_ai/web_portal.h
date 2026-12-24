@@ -14,6 +14,7 @@
 #include "board_config.h"
 #include "config_manager.h"
 #include "es8311_driver.h"
+#include "alarm_manager.h"
 #include "oled_ui.h"
 
 // ============================================================================
@@ -74,9 +75,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
   <div class="tabs">
     <div class="tab active" onclick="openTab('wifi',this)">📶 WiFi</div>
-    <div class="tab" onclick="openTab('ai',this)">✨ Gemini AI</div>
-    <div class="tab" onclick="openTab('audio',this)">🎙️ เสียง/พูดสวน</div>
-    <div class="tab" onclick="openTab('ota',this)">🚀 OTA / ระบบ</div>
+    <div class="tab" onclick="openTab('ai',this)">✨ Gemini</div>
+    <div class="tab" onclick="openTab('audio',this)">🎙️ เสียง</div>
+    <div class="tab" onclick="openTab('alarm',this)">⏰ ปลุก</div>
+    <div class="tab" onclick="openTab('ota',this)">🚀 OTA</div>
   </div>
 
   <!-- TAB 1: STATUS & WIFI -->
@@ -193,7 +195,45 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     </div>
   </div>
 
-  <!-- TAB 4: OTA & SYSTEM -->
+  <!-- TAB 4: ALARM & TIMER -->
+  <div id="tab-alarm" class="panel">
+    <div class="grid">
+      <div class="stat"><div class="k">เวลาบนบอร์ด (UTC+7)</div><div class="v" id="alNow">--:--:--</div></div>
+      <div class="stat"><div class="k">จับเวลาถอยหลัง</div><div class="v" id="alTimer">ไม่มี</div></div>
+    </div>
+
+    <button id="btnStopAlarm" class="btn-danger" style="width:100%;margin-bottom:12px;display:none" onclick="stopAlarm()">🔕 หยุดเสียงปลุกทันที!</button>
+
+    <h3 style="margin:6px 0 8px;font-size:.98rem">⏰ เพิ่มนาฬิกาปลุก (เก็บในบอร์ด ปลุกได้แม้เน็ตหลุด)</h3>
+    <div class="row">
+      <div style="max-width:130px">
+        <label>เวลา (ชั่วโมง:นาที)</label>
+        <input id="alTime" type="time" value="07:00">
+      </div>
+      <div>
+        <label>ป้ายเตือน</label>
+        <input id="alLabel" placeholder="เช่น ตื่นนอน / กินยา">
+      </div>
+    </div>
+    <div class="toggle">
+      <span>ปลุกซ้ำทุกวัน</span>
+      <input type="checkbox" id="alRepeat" checked>
+    </div>
+    <button class="btn-primary" onclick="addAlarm()">➕ เพิ่มนาฬิกาปลุก</button>
+
+    <div id="alarmList" style="margin-top:12px"></div>
+
+    <hr style="border:none;border-top:1px solid var(--border);margin:16px 0">
+    <h3 style="margin:0 0 8px;font-size:.98rem">⏳ ตั้งจับเวลาถอยหลังด่วน</h3>
+    <div class="row">
+      <button class="btn-outline" onclick="setQuickTimer(1)">1 นาที</button>
+      <button class="btn-outline" onclick="setQuickTimer(5)">5 นาที</button>
+      <button class="btn-outline" onclick="setQuickTimer(10)">10 นาที</button>
+      <button class="btn-outline" onclick="setQuickTimer(30)">30 นาที</button>
+    </div>
+  </div>
+
+  <!-- TAB 5: OTA & SYSTEM -->
   <div id="tab-ota" class="panel">
     <h3 style="margin-top:0;font-size:1rem">📦 อัปเดตเฟิร์มแวร์ผ่านไฟล์ (.bin)</h3>
     <div class="hint">ใน Arduino IDE ไปที่ <b>Sketch → Export Compiled Binary</b> แล้วเลือกไฟล์ <code>.ino.bin</code> ที่นี่</div>
@@ -230,6 +270,7 @@ function openTab(name,el){
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
   el.classList.add('active');
   $('tab-'+name).classList.add('active');
+  if(name==='alarm') loadAlarms();
 }
 async function loadStatus(fillInputs=false){
   try{
@@ -356,9 +397,39 @@ async function doAction(ep,msg){
   toast(msg);
   try{await fetch(ep,{method:'POST'});}catch(e){}
 }
+async function loadAlarms(){
+  try{
+    const r=await fetch('/api/alarms');
+    const d=await r.json();
+    $('alNow').textContent=d.current_time||'--:--:--';
+    $('btnStopAlarm').style.display=d.ringing?'block':'none';
+    if(d.timer_active){
+      const m=Math.floor(d.timer_remaining_sec/60), s=d.timer_remaining_sec%60;
+      $('alTimer').textContent=m+'น. '+s+'วิ ('+(d.timer_label||'')+')';
+    }else{$('alTimer').textContent='ไม่มี';}
+    const list=$('alarmList');
+    if(!d.alarms||!d.alarms.length){
+      list.innerHTML='<div class="hint">ยังไม่มีนาฬิกาปลุก (สั่งด้วยเสียงได้เลย เช่น "ตั้งปลุก 7 โมงเช้า")</div>';
+      return;
+    }
+    list.innerHTML=d.alarms.map(a=>`<div class="toggle" style="margin-top:6px"><div><strong>${a.time}</strong> — ${a.label||'นาฬิกาปลุก'} <span class="hint">${a.repeat_daily?'(ทุกวัน)':'(ครั้งเดียว)'}</span></div><div style="display:flex;gap:6px"><button class="btn-outline" style="padding:5px 9px" onclick="toggleAlarm(${a.id})">${a.enabled?'🔔 เปิด':'🔕 ปิด'}</button><button class="btn-danger" style="padding:5px 9px" onclick="delAlarm(${a.id})">ลบ</button></div></div>`).join('');
+  }catch(e){}
+}
+async function addAlarm(){
+  const t=($('alTime').value||'07:00').split(':');
+  const h=parseInt(t[0],10), m=parseInt(t[1],10);
+  await fetch('/api/alarms/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hour:h,minute:m,label:$('alLabel').value.trim(),repeat_daily:$('alRepeat').checked})});
+  toast('ตั้งนาฬิกาปลุกแล้ว!');
+  loadAlarms();
+}
+async function toggleAlarm(id){await fetch('/api/alarms/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});loadAlarms();}
+async function delAlarm(id){await fetch('/api/alarms/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});toast('ลบนาฬิกาปลุกแล้ว');loadAlarms();}
+async function stopAlarm(){await fetch('/api/alarms/stop',{method:'POST'});toast('ปิดเสียงปลุกแล้ว');loadAlarms();}
+async function setQuickTimer(mins){await fetch('/api/timer/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seconds:mins*60,label:'จับเวลา '+mins+' นาที'})});toast('ตั้งจับเวลา '+mins+' นาทีแล้ว!');loadAlarms();}
 loadStatus(true);
 setInterval(()=>loadStatus(false), 8000);
 setInterval(pollLiveAudio, 500);
+setInterval(()=>{if(activeTab==='alarm')loadAlarms();}, 2000);
 </script>
 </body>
 </html>
@@ -369,8 +440,8 @@ setInterval(pollLiveAudio, 500);
 // ============================================================================
 class WebPortal {
 public:
-  WebPortal(ConfigManager& cfgMgr, ES8311Audio& audio, OledUI& oled)
-    : server_(80), cfgMgr_(cfgMgr), audio_(audio), oled_(oled) {}
+  WebPortal(ConfigManager& cfgMgr, ES8311Audio& audio, OledUI& oled, AlarmManager& alarmMgr)
+    : server_(80), cfgMgr_(cfgMgr), audio_(audio), oled_(oled), alarmMgr_(alarmMgr) {}
 
   std::function<void()> onConfigUpdated;
   std::function<bool()> isBridgeConnectedFn;
@@ -463,6 +534,7 @@ private:
   ConfigManager& cfgMgr_;
   ES8311Audio& audio_;
   OledUI& oled_;
+  AlarmManager& alarmMgr_;
   bool apMode_ = false;
   String apSsid_;
   String pendingUrlOta_;
@@ -675,6 +747,61 @@ private:
       server_.send(ok ? 200 : 503, "application/json",
                    ok ? "{\"message\":\"ส่งให้ Gemini แล้ว รอฟังเสียงจากลำโพง!\"}"
                       : "{\"message\":\"ยังไม่ได้เชื่อมต่อ Bridge Server\"}");
+    });
+
+    // Alarm & Timer REST API
+    server_.on("/api/alarms", HTTP_GET, [this]() {
+      JsonDocument doc;
+      alarmMgr_.fillJson(doc.to<JsonObject>());
+      String out;
+      serializeJson(doc, out);
+      server_.send(200, "application/json", out);
+    });
+
+    server_.on("/api/alarms/add", HTTP_POST, [this]() {
+      JsonDocument doc;
+      if (deserializeJson(doc, server_.arg("plain"))) {
+        server_.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+        return;
+      }
+      int h = doc["hour"] | 7;
+      int m = doc["minute"] | 0;
+      String lbl = doc["label"] | "นาฬิกาปลุก";
+      bool rep = doc["repeat_daily"] | false;
+      int id = alarmMgr_.addAlarm((uint8_t)h, (uint8_t)m, lbl, rep);
+      server_.send(id >= 0 ? 200 : 400, "application/json", id >= 0 ? "{\"ok\":true}" : "{\"error\":\"Full\"}");
+    });
+
+    server_.on("/api/alarms/toggle", HTTP_POST, [this]() {
+      JsonDocument doc;
+      if (!deserializeJson(doc, server_.arg("plain"))) {
+        alarmMgr_.toggleAlarm(doc["id"] | -1);
+      }
+      server_.send(200, "application/json", "{\"ok\":true}");
+    });
+
+    server_.on("/api/alarms/delete", HTTP_POST, [this]() {
+      JsonDocument doc;
+      if (!deserializeJson(doc, server_.arg("plain"))) {
+        alarmMgr_.deleteAlarm(doc["id"] | -1);
+      }
+      server_.send(200, "application/json", "{\"ok\":true}");
+    });
+
+    server_.on("/api/alarms/stop", HTTP_POST, [this]() {
+      alarmMgr_.stopRinging();
+      audio_.flushSpeaker();
+      server_.send(200, "application/json", "{\"ok\":true}");
+    });
+
+    server_.on("/api/timer/set", HTTP_POST, [this]() {
+      JsonDocument doc;
+      if (!deserializeJson(doc, server_.arg("plain"))) {
+        uint32_t sec = doc["seconds"] | 60;
+        String lbl = doc["label"] | "ครบเวลาแล้ว";
+        alarmMgr_.setTimer(sec, lbl);
+      }
+      server_.send(200, "application/json", "{\"ok\":true}");
     });
 
     // POST /api/reboot

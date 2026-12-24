@@ -207,6 +207,30 @@ public:
     }
   }
 
+  // เล่นเสียงเมโลดี้นาฬิกาปลุก 4 โน้ตสดใส (C5 -> E5 -> G5 -> C6)
+  void playAlarmMelody() {
+    const float freqs[4] = { 523.25f, 659.25f, 783.99f, 1046.50f };
+    const int samplesPerTone = AUDIO_SAMPLE_RATE / 9;  // ~111ms ต่อโน้ต (รวม ~444ms)
+    int16_t chunk[AUDIO_FRAME_SAMPLES];
+
+    for (int t = 0; t < 4; ++t) {
+      int produced = 0;
+      while (produced < samplesPerTone) {
+        int n = min((int)AUDIO_FRAME_SAMPLES, samplesPerTone - produced);
+        for (int i = 0; i < n; ++i) {
+          int idx = produced + i;
+          float env = 1.0f;
+          if (idx < 120) env = (float)idx / 120.0f;
+          else if (idx > samplesPerTone - 260) env = (float)(samplesPerTone - idx) / 260.0f;
+          float phase = 2.0f * PI * freqs[t] * (float)idx / (float)AUDIO_SAMPLE_RATE;
+          chunk[i] = (int16_t)(sinf(phase) * 12500.0f * env);
+        }
+        speakerBuffer.write(reinterpret_cast<const uint8_t*>(chunk), n * sizeof(int16_t));
+        produced += n;
+      }
+    }
+  }
+
   // สแกนอุปกรณ์ I2C บนบัส (ช่วยตรวจสอบว่าบอร์ดเจอ OLED 0x3C และ ES8311 0x18 หรือไม่)
   static String scanI2CDevices() {
     String found;

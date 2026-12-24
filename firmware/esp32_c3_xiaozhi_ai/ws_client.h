@@ -20,6 +20,7 @@ public:
   std::function<void(JsonObject out)> onStatusRequested;
   std::function<uint8_t(int volume)> onSetVolumeRequested;
   std::function<String(const String& fx)> onSetVoiceFxRequested;
+  std::function<void(const String& action, JsonObject req, JsonObject resp)> onAlarmRpcRequested;
 
   void begin(const AppConfig& cfg) {
     cfg_ = &cfg;
@@ -87,6 +88,18 @@ public:
   void sendSpeechEnd() {
     if (!connected_ || !sessionReady_) return;
     ws_.sendTXT("{\"type\":\"speech_end\"}");
+  }
+
+  // แจ้งเซิร์ฟเวอร์เมื่อถึงเวลาปลุก เพื่อเด้งเตือนบนหน้าจอ Bilan AI ด้วย
+  void sendAlarmTriggered(const String& label, const String& timeStr) {
+    if (!connected_) return;
+    JsonDocument doc;
+    doc["type"]  = "alarm_triggered";
+    doc["label"] = label;
+    doc["time"]  = timeStr;
+    String out;
+    serializeJson(doc, out);
+    ws_.sendTXT(out);
   }
 
   // ส่งข้อความทดสอบให้ Gemini ตอบเป็นเสียงกลับมาทันที (ทดสอบได้จากหน้าเว็บ)
@@ -214,6 +227,24 @@ private:
       JsonObject data = resp["data"].to<JsonObject>();
       data["ok"] = true;
       data["voice_fx"] = applied;
+      String out;
+      serializeJson(resp, out);
+      ws_.sendTXT(out);
+    } else if (strcmp(msgType, "alarm_set") == 0 ||
+               strcmp(msgType, "timer_set") == 0 ||
+               strcmp(msgType, "alarm_list") == 0 ||
+               strcmp(msgType, "alarm_delete") == 0 ||
+               strcmp(msgType, "alarm_stop") == 0) {
+      String reqId = doc["req_id"] | "";
+      JsonDocument resp;
+      resp["type"] = "status_report";
+      resp["req_id"] = reqId;
+      JsonObject data = resp["data"].to<JsonObject>();
+      if (onAlarmRpcRequested) {
+        onAlarmRpcRequested(String(msgType), doc.as<JsonObject>(), data);
+      } else {
+        data["error"] = "Alarm handler unavailable";
+      }
       String out;
       serializeJson(resp, out);
       ws_.sendTXT(out);

@@ -5,7 +5,7 @@
 // ============================================================================
 // Firmware Metadata
 // ============================================================================
-#define FW_VERSION        "1.6.1"
+#define FW_VERSION        "1.7.0"
 #define DEVICE_NAME       "Bilan-AI-C3"
 #define MDNS_HOSTNAME     "bilan-ai"
 
@@ -95,6 +95,7 @@ enum class AiState : uint8_t {
   THINKING,
   SPEAKING,
   MUTED,
+  ALARM_RINGING,
   OTA_UPDATING,
   ERROR_STATE
 };

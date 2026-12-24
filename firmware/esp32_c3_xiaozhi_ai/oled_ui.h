@@ -77,6 +77,9 @@ public:
       case AiState::OTA_UPDATING:
         drawOtaScreen();
         break;
+      case AiState::ALARM_RINGING:
+        drawAlarmScreen();
+        break;
       case AiState::ERROR_STATE:
         drawErrorScreen();
         break;
@@ -234,6 +237,35 @@ private:
     display_.fillRect(10, 30, fillW, 10, SSD1306_WHITE);
     display_.setCursor(52, 50);
     display_.printf("%u%%", otaPercent_);
+  }
+
+  void drawAlarmScreen() {
+    // กระพริบและสั่นตามจังหวะปลุก
+    int shake = ((frameCount_ % 4) < 2) ? -3 : 3;
+    bool invert = ((frameCount_ / 6) % 2) == 1;
+    if (invert) {
+      display_.fillScreen(SSD1306_WHITE);
+      display_.setTextColor(SSD1306_BLACK);
+    } else {
+      display_.setTextColor(SSD1306_WHITE);
+    }
+
+    display_.setTextSize(2);
+    display_.setCursor(22 + shake, 8);
+    display_.print("ALARM!");
+
+    display_.setTextSize(2);
+    String t = subtitle_.length() > 0 ? subtitle_.substring(0, 8) : "WAKE UP";
+    int tx = (OLED_WIDTH - (int)t.length() * 12) / 2;
+    if (tx < 0) tx = 0;
+    display_.setCursor(tx, 32);
+    display_.print(t);
+
+    display_.setTextSize(1);
+    display_.setCursor(16, 54);
+    display_.print("Press BOOT to stop");
+
+    display_.setTextColor(SSD1306_WHITE);
   }
 
   void drawErrorScreen() {
