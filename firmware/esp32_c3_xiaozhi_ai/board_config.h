@@ -5,7 +5,7 @@
 // ============================================================================
 // Firmware Metadata
 // ============================================================================
-#define FW_VERSION        "1.5.0"
+#define FW_VERSION        "1.5.3"
 #define DEVICE_NAME       "Xiaozhi-Gemini-C3"
 #define MDNS_HOSTNAME     "xiaozhi-ai"
 
@@ -80,8 +80,8 @@
 #define AUDIO_FRAME_SAMPLES     (AUDIO_SAMPLE_RATE * AUDIO_FRAME_MS / 1000)   // 320 samples
 #define AUDIO_FRAME_BYTES       (AUDIO_FRAME_SAMPLES * sizeof(int16_t))       // 640 bytes
 
-// Speaker Ring Buffer (เก็บเสียงขาเข้าได้ ~1.0 วินาที ป้องกันเสียงขาดช่วง)
-#define SPK_RING_BUFFER_SIZE    32768
+// Speaker Ring Buffer (24KB = ~0.75 วินาที รองรับ Cloud jitter โดยยังเหลือ RAM ให้ TLS/WSS + WiFi เสถียร)
+#define SPK_RING_BUFFER_SIZE    24576
 
 // ============================================================================
 // Assistant Runtime States

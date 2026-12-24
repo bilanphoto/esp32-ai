@@ -223,7 +223,7 @@ function openTab(name,el){
   el.classList.add('active');
   $('tab-'+name).classList.add('active');
 }
-async function loadStatus(){
+async function loadStatus(fillInputs=false){
   try{
     const r=await fetch('/api/config');
     const d=await r.json();
@@ -239,15 +239,17 @@ async function loadStatus(){
     }
     $('stI2c').textContent=d.i2cDevices||'-';
 
-    ['wifiSsid','bridgeHost','bridgePort','geminiModel','geminiVoice','systemPrompt','otaUrl'].forEach(k=>{
-      if(d[k]!==undefined) $(k).value=d[k];
-    });
-    if(d.hasApiKey) $('geminiApiKey').placeholder='(บันทึก API Key ไว้แล้ว — พิมพ์ใหม่หากต้องการเปลี่ยน)';
-    $('speakerVolume').value=d.speakerVolume; $('vSpk').textContent=d.speakerVolume+'%';
-    $('micGain').value=d.micGain; $('vMic').textContent=d.micGain+'%';
-    $('vadThreshold').value=d.vadThreshold; $('vVad').textContent=d.vadThreshold;
-    $('bargeInThreshold').value=d.bargeInThreshold; $('vBarge').textContent=d.bargeInThreshold;
-    $('handsFreeEnabled').checked=!!d.handsFreeEnabled;
+    if(fillInputs){
+      ['wifiSsid','bridgeHost','bridgePort','geminiModel','geminiVoice','systemPrompt','otaUrl'].forEach(k=>{
+        if(d[k]!==undefined) $(k).value=d[k];
+      });
+      if(d.hasApiKey) $('geminiApiKey').placeholder='(บันทึก API Key ไว้แล้ว — พิมพ์ใหม่หากต้องการเปลี่ยน)';
+      $('speakerVolume').value=d.speakerVolume; $('vSpk').textContent=d.speakerVolume+'%';
+      $('micGain').value=d.micGain; $('vMic').textContent=d.micGain+'%';
+      $('vadThreshold').value=d.vadThreshold; $('vVad').textContent=d.vadThreshold;
+      $('bargeInThreshold').value=d.bargeInThreshold; $('vBarge').textContent=d.bargeInThreshold;
+      $('handsFreeEnabled').checked=!!d.handsFreeEnabled;
+    }
   }catch(e){console.error(e);}
 }
 async function pollLiveAudio(){
@@ -306,7 +308,7 @@ async function saveConfig(rebootAfter){
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const res=await r.json();
   toast(res.message||'บันทึกสำเร็จ');
-  if(!rebootAfter) setTimeout(loadStatus,800);
+  if(!rebootAfter) setTimeout(()=>loadStatus(true),800);
 }
 function uploadOta(){
   const f=$('otaFile').files[0];
@@ -345,8 +347,8 @@ async function doAction(ep,msg){
   toast(msg);
   try{await fetch(ep,{method:'POST'});}catch(e){}
 }
-loadStatus();
-setInterval(loadStatus, 8000);
+loadStatus(true);
+setInterval(()=>loadStatus(false), 8000);
 setInterval(pollLiveAudio, 500);
 </script>
 </body>
@@ -373,8 +375,11 @@ public:
 
   // เริ่มต้นเชื่อมต่อ WiFi หากไม่มีค่าหรือเชื่อมไม่ติด จะเปิด AP Captive Portal อัตโนมัติ
   bool beginWiFiOrAP() {
+    WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);  // ปิด WiFi power save เพื่อลด latency เสียง
+    WiFi.setSleep(false);             // ปิด WiFi power save เพื่อลด latency เสียง
+    WiFi.setTxPower(WIFI_POWER_15dBm); // ลดไฟพีค TX บน ESP32-C3 กัน WiFi หลุด/รีเซ็ตตอนต่อ SSL
+    WiFi.setAutoReconnect(true);
 
     if (cfgMgr_.hasWiFiConfig()) {
       oled_.setState(AiState::CONNECTING, cfgMgr_.cfg.wifiSsid);
@@ -384,7 +389,7 @@ public:
       WiFi.begin(cfgMgr_.cfg.wifiSsid.c_str(), cfgMgr_.cfg.wifiPass.c_str());
 
       unsigned long startMs = millis();
-      while (WiFi.status() != WL_CONNECTED && millis() - startMs < 15000) {
+      while (WiFi.status() != WL_CONNECTED && millis() - startMs < 20000) {
         delay(250);
         Serial.print(".");
       }

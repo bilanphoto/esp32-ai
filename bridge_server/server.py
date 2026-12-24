@@ -47,7 +47,7 @@ GEMINI_LIVE_WS_BASE = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
-ESP_FRAME_BYTES = 640  # 20ms @ 16kHz, 16-bit mono
+ESP_FRAME_BYTES = 1920  # 60ms @ 16kHz, 16-bit mono (ลดจำนวนแพ็กเก็ต TLS บน Cloud 3 เท่า เสียงลื่นไม่ขาด)
 
 
 def resample_pcm16_24k_to_16k(pcm_24k: bytes) -> bytes:
@@ -108,6 +108,7 @@ class GeminiBridgeSession:
         self.outbound_audio: asyncio.Queue[Optional[bytes]] = asyncio.Queue()
         self.pending_requests: dict[str, asyncio.Future] = {}
         self.req_seq: int = 0
+        self.ai_speaking: bool = False
         self.drop_until: float = 0.0
         self.closed = False
 
@@ -142,7 +143,7 @@ class GeminiBridgeSession:
                 break
 
     async def _esp_audio_sender_loop(self):
-        """ส่งเสียง PCM 16kHz ลง ESP32-C3 ตามจังหวะเวลาจริง (20ms/เฟรม) ป้องกันบัฟเฟอร์ล้น"""
+        """ส่งเสียง PCM 16kHz ลง ESP32-C3 ตามจังหวะเวลาจริง (60ms/เฟรม) ป้องกันบัฟเฟอร์ล้นและลด TLS overhead"""
         loop = asyncio.get_running_loop()
         next_send = 0.0
         burst_left = 0
@@ -153,14 +154,16 @@ class GeminiBridgeSession:
                     # สัญญาณจบเทิร์น (turnComplete) — ส่งหลังจากเล่นเสียงค้างหมดแล้ว
                     next_send = 0.0
                     burst_left = 0
+                    self.ai_speaking = False
                     await self.send_esp_json({"type": "state", "state": "idle"})
                     continue
 
+                self.ai_speaking = True
                 now = loop.time()
-                if next_send == 0.0 or now - next_send > 0.2:
-                    # เริ่มเทิร์นใหม่: ส่ง 4 เฟรมแรกทันทีแบบไม่หน่วง เพื่อให้เสียงออกลำโพงไวสุด
+                if next_send == 0.0 or now - next_send > 0.35:
+                    # เริ่มเทิร์นใหม่: ส่ง 2 เฟรมแรก (120ms) ทันทีเพื่อ pre-fill ring buffer
                     next_send = now
-                    burst_left = 4
+                    burst_left = 2
 
                 if burst_left > 0:
                     burst_left -= 1
@@ -172,7 +175,9 @@ class GeminiBridgeSession:
                 if self.esp_ws.closed:
                     break
                 await self.esp_ws.send_bytes(item)
-                next_send += 0.0195  # 19.5ms ต่อเฟรม 20ms (พอดีกับ I2S 16kHz ไม่ล้นและไม่ขาด)
+                # คำนวณเวลาจริงตามขนาดเฟรม (16kHz * 2 bytes = 32000 bytes/sec)
+                frame_sec = len(item) / 32000.0
+                next_send += max(0.015, frame_sec - 0.002)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -243,10 +248,9 @@ class GeminiBridgeSession:
                 "realtimeInputConfig": {
                     "automaticActivityDetection": {
                         "disabled": False,
-                        "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                         "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
                         "prefixPaddingMs": 40,
-                        "silenceDurationMs": 250,
+                        "silenceDurationMs": 350,
                     }
                 },
                 "systemInstruction": {
@@ -320,6 +324,9 @@ class GeminiBridgeSession:
     async def forward_audio_to_gemini(self, pcm_16k: bytes):
         if not self.gemini_ws:
             return
+        # กันเสียงสะท้อนหลงเข้ามาตัดคำตอบขณะ AI กำลังพูด (จะยอมรับเสียงใหม่เฉพาะเมื่อผู้ใช้พูดสวนจริงผ่าน interrupt)
+        if self.ai_speaking:
+            return
         msg = {
             "realtimeInput": {
                 "mediaChunks": [
@@ -337,6 +344,7 @@ class GeminiBridgeSession:
 
     async def handle_barge_in(self):
         log.info("ESP32 triggered BARGE-IN -> dropping remaining audio of current turn")
+        self.ai_speaking = False
         self.drop_until = asyncio.get_running_loop().time() + 1.5
         self.clear_outbound_audio()
 
@@ -385,6 +393,7 @@ class GeminiBridgeSession:
 
                 if server_content.get("interrupted"):
                     log.info("Gemini confirmed interruption")
+                    self.ai_speaking = False
                     self.drop_until = 0.0
                     self.clear_outbound_audio()
                     await self.send_esp_json({"type": "interrupted"})
@@ -398,9 +407,10 @@ class GeminiBridgeSession:
                         if inline and inline.get("mimeType", "").startswith("audio/pcm"):
                             if now < self.drop_until:
                                 continue
+                            self.ai_speaking = True
                             pcm_24k = base64.b64decode(inline["data"])
                             pcm_16k = resample_pcm16_24k_to_16k(pcm_24k)
-                            # ใส่เข้าคิวทีละ 640 bytes (20ms) ให้ _esp_audio_sender_loop ป้อนตามเวลาจริง
+                            # ใส่เข้าคิวทีละ 1920 bytes (60ms) ให้ _esp_audio_sender_loop ป้อนตามเวลาจริง
                             for offset in range(0, len(pcm_16k), ESP_FRAME_BYTES):
                                 chunk = pcm_16k[offset : offset + ESP_FRAME_BYTES]
                                 if len(chunk) > 0:

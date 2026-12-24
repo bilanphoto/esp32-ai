@@ -46,6 +46,7 @@ volatile uint16_t latestMicRms = 0;
 bool isMuted = false;
 unsigned long lastSpeechMs = 0;
 unsigned long lastAiAudioMs = 0;
+unsigned long lastWifiCheckMs = 0;
 uint8_t bargeInHitCount = 0;
 
 // Button handling (กดสั้น = Mute/Unmute, กดค้าง 5 วิ = เปิด WiFi Config AP)
@@ -130,14 +131,14 @@ void processHandsFreeAudio() {
 
   bool aiCurrentlySpeaking = (currentState == AiState::SPEAKING) ||
                              (audio.speakerBuffer.available() > AUDIO_FRAME_BYTES) ||
-                             (now - lastAiAudioMs < 350);
+                             (now - lastAiAudioMs < 1200);
 
   if (aiCurrentlySpeaking) {
     // โหมดกำลังพูด: ใช้เกณฑ์ Barge-In ที่สูงกว่าเสียงสะท้อนลำโพง
-    // หากเสียงดังเกิน bargeInThreshold ต่อเนื่อง 6 เฟรม (120ms) -> ถือว่าผู้ใช้ "พูดสวน"!
+    // หากเสียงดังเกิน bargeInThreshold ต่อเนื่อง 8 เฟรม (160ms) -> ถือว่าผู้ใช้ "พูดสวน"!
     if (rms >= cfgMgr.cfg.bargeInThreshold) {
       bargeInHitCount++;
-      if (bargeInHitCount >= 6) {
+      if (bargeInHitCount >= 8) {
         Serial.printf("[Audio] BARGE-IN detected! (RMS=%u) Interrupting AI...\n", rms);
         audio.flushSpeaker();       // ตัดเสียงลำโพงทันทีใน < 20ms
         bridge.sendInterrupt();     // แจ้ง Bridge/Gemini หยุดตอบรอบเดิม
@@ -205,8 +206,8 @@ void setup() {
   // 4. Init ES8311 Audio Codec + Full-Duplex I2S
   audio.begin(cfgMgr.cfg.speakerVolume, cfgMgr.cfg.micGain);
 
-  // 5. Start Speaker Output Task
-  xTaskCreate(speakerOutputTask, "spk_task", 3072, nullptr, 2, nullptr);
+  // 5. Start Speaker Output Task (Priority 1 เท่ากับ loopTask เพื่อไม่แย่ง CPU ตอน WiFi/TLS Handshake)
+  xTaskCreate(speakerOutputTask, "spk_task", 2560, nullptr, 1, nullptr);
 
   // 6. Wire WebPortal Callbacks
   portal.isBridgeConnectedFn = []() { return bridge.isSessionReady(); };
@@ -283,14 +284,26 @@ void loop() {
   portal.loop();
 
   if (!portal.isApMode()) {
-    bridge.loop();
-    processHandsFreeAudio();
+    if (WiFi.status() == WL_CONNECTED) {
+      bridge.loop();
+      processHandsFreeAudio();
 
-    // หาก AI พูดจบแล้วและไม่มีเสียงค้างในบัฟเฟอร์ กลับสู่สถานะ IDLE
-    if (currentState == AiState::SPEAKING &&
-        audio.speakerBuffer.available() == 0 &&
-        millis() - lastAiAudioMs > 500) {
-      setAppState(AiState::IDLE, WiFi.localIP().toString());
+      // หาก AI พูดจบแล้วและไม่มีเสียงค้างในบัฟเฟอร์ (เผื่อ Cloud jitter 1.5 วิ) กลับสู่สถานะ IDLE
+      if (currentState == AiState::SPEAKING &&
+          audio.speakerBuffer.available() == 0 &&
+          millis() - lastAiAudioMs > 1500) {
+        setAppState(AiState::IDLE, WiFi.localIP().toString());
+      }
+    } else {
+      // ถ้า WiFi หลุดชั่วคราว อย่าให้ WebSocket/TLS พยายามต่อซ้ำจนค้าง — ค่อยๆ reconnect ทุก 10 วิ
+      if (currentState != AiState::CONNECTING) {
+        setAppState(AiState::CONNECTING);
+      }
+      if (millis() - lastWifiCheckMs > 10000) {
+        lastWifiCheckMs = millis();
+        Serial.printf("[WiFi] Lost connection (heap=%u), reconnecting...\n", ESP.getFreeHeap());
+        WiFi.reconnect();
+      }
     }
   }
 

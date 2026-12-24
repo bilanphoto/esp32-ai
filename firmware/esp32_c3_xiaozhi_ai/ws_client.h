@@ -55,8 +55,8 @@ public:
     ws_.onEvent([this](WStype_t type, uint8_t* payload, size_t length) {
       handleEvent(type, payload, length);
     });
-    ws_.setReconnectInterval(3000);
-    ws_.enableHeartbeat(15000, 4000, 2);
+    ws_.setReconnectInterval(5000);
+    ws_.enableHeartbeat(20000, 6000, 3);
   }
 
   void reconnect(const AppConfig& cfg) {
