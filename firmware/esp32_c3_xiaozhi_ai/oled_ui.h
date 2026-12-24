@@ -93,7 +93,7 @@ private:
   bool ready_ = false;
   AiState state_ = AiState::BOOTING;
   String subtitle_ = "";
-  String apSsid_ = "Xiaozhi-AI";
+  String apSsid_ = "bilan_ai";
   String apIp_ = "192.168.4.1";
   uint16_t audioRms_ = 0;
   uint8_t otaPercent_ = 0;

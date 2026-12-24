@@ -5,9 +5,9 @@
 // ============================================================================
 // Firmware Metadata
 // ============================================================================
-#define FW_VERSION        "1.6.0"
-#define DEVICE_NAME       "Xiaozhi-Gemini-C3"
-#define MDNS_HOSTNAME     "xiaozhi-ai"
+#define FW_VERSION        "1.6.1"
+#define DEVICE_NAME       "Bilan-AI-C3"
+#define MDNS_HOSTNAME     "bilan-ai"
 
 // ============================================================================
 // Board Preset Selection

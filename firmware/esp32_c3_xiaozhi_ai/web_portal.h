@@ -25,7 +25,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Xiaozhi Gemini AI — Board Settings</title>
+<title>Bilan AI — Board Settings</title>
 <style>
   :root{--bg:#0d1117;--card:#161b22;--border:#30363d;--accent:#3b82f6;--accent2:#10b981;--danger:#ef4444;--text:#e6edf3;--muted:#8b949e}
   *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
@@ -68,8 +68,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <body>
 <div class="wrap">
   <header>
-    <h1>🤖 Xiaozhi Gemini AI</h1>
-    <span class="badge" id="fwBadge">v1.0.0</span>
+    <h1>🤖 Bilan AI</h1>
+    <span class="badge" id="fwBadge">v1.6.1</span>
   </header>
 
   <div class="tabs">
@@ -427,10 +427,7 @@ public:
     delay(100);
     WiFi.mode(WIFI_AP_STA);
 
-    uint32_t chipId = (uint32_t)(ESP.getEfuseMac() & 0xFFFF);
-    char ssidBuf[32];
-    snprintf(ssidBuf, sizeof(ssidBuf), "Xiaozhi-AI-%04X", chipId);
-    apSsid_ = String(ssidBuf);
+    apSsid_ = "bilan_ai";
 
     WiFi.softAP(apSsid_.c_str());
     delay(100);
