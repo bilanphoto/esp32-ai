@@ -5,7 +5,7 @@
 // ============================================================================
 // Firmware Metadata
 // ============================================================================
-#define FW_VERSION        "1.5.3"
+#define FW_VERSION        "1.5.4"
 #define DEVICE_NAME       "Xiaozhi-Gemini-C3"
 #define MDNS_HOSTNAME     "xiaozhi-ai"
 

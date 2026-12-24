@@ -82,6 +82,12 @@ public:
     ws_.sendTXT("{\"type\":\"interrupt\"}");
   }
 
+  // แจ้งเซิร์ฟเวอร์ว่าผู้ใช้พูดจบประโยคแล้ว ให้ Gemini ตอบทันที
+  void sendSpeechEnd() {
+    if (!connected_ || !sessionReady_) return;
+    ws_.sendTXT("{\"type\":\"speech_end\"}");
+  }
+
   // ส่งข้อความทดสอบให้ Gemini ตอบเป็นเสียงกลับมาทันที (ทดสอบได้จากหน้าเว็บ)
   bool sendTextPrompt(const String& text) {
     if (!connected_ || !sessionReady_ || text.length() == 0) return false;

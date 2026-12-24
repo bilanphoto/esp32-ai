@@ -47,6 +47,7 @@ bool isMuted = false;
 unsigned long lastSpeechMs = 0;
 unsigned long lastAiAudioMs = 0;
 unsigned long lastWifiCheckMs = 0;
+bool speechTurnActive = false;
 uint8_t bargeInHitCount = 0;
 
 // Button handling (กดสั้น = Mute/Unmute, กดค้าง 5 วิ = เปิด WiFi Config AP)
@@ -154,24 +155,34 @@ void processHandsFreeAudio() {
   }
 
   // โหมดปกติ (IDLE / LISTENING / THINKING):
-  // ส่งเสียงเข้า Gemini Live API แบบไวพิเศษ (ตอบทันทีไม่ต้องรอคิดนาน):
-  // - ขณะพูด: ส่งเสียงจริงทันที
-  // - หลังหยุดพูด 250ms: ส่ง silence ดิจิทัลสะอาดๆ 350ms เพื่อให้ Gemini VAD จบเทิร์นทันที!
+  // - ขณะพูด + เว้นวรรคสั้น (< 400ms): ส่งเสียงจริงต่อเนื่อง
+  // - หลังหยุดพูด 400..1050ms: ส่ง silence ดิจิทัลสะอาดๆ เพื่อให้ Gemini VAD ปิดเทิร์น
+  // - เมื่อครบ 750ms: ส่ง speech_end (audioStreamEnd) ยืนยันให้ Gemini ตอบทันทีไม่ค้างรอ!
   if (rms >= cfgMgr.cfg.vadThreshold) {
     lastSpeechMs = now;
+    speechTurnActive = true;
     if (currentState != AiState::LISTENING) {
       setAppState(AiState::LISTENING);
     }
   }
 
   unsigned long sinceSpeech = now - lastSpeechMs;
-  if (sinceSpeech < 260) {
-    bridge.sendAudioFrame(micFrame, got);
-  } else if (sinceSpeech < 650) {
-    static int16_t silenceFrame[AUDIO_FRAME_SAMPLES] = {0};
-    bridge.sendAudioFrame(silenceFrame, AUDIO_FRAME_SAMPLES);
-  } else if (currentState == AiState::LISTENING) {
-    setAppState(AiState::THINKING);
+  if (speechTurnActive) {
+    if (sinceSpeech < 400) {
+      bridge.sendAudioFrame(micFrame, got);
+    } else if (sinceSpeech < 1050) {
+      static int16_t silenceFrame[AUDIO_FRAME_SAMPLES] = {0};
+      bridge.sendAudioFrame(silenceFrame, AUDIO_FRAME_SAMPLES);
+      if (sinceSpeech >= 750) {
+        speechTurnActive = false;
+        bridge.sendSpeechEnd();
+        setAppState(AiState::THINKING);
+      }
+    } else {
+      speechTurnActive = false;
+      bridge.sendSpeechEnd();
+      setAppState(AiState::THINKING);
+    }
   }
 }
 

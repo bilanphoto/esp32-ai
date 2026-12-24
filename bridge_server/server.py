@@ -149,7 +149,16 @@ class GeminiBridgeSession:
         burst_left = 0
         try:
             while not self.esp_ws.closed:
-                item = await self.outbound_audio.get()
+                try:
+                    item = await asyncio.wait_for(self.outbound_audio.get(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    # Failsafe: ถ้าไม่มีเสียงใหม่จาก Gemini เกิน 1.5 วิ ให้ปลดล็อกไมค์เสมอ
+                    if self.ai_speaking:
+                        self.ai_speaking = False
+                        next_send = 0.0
+                        burst_left = 0
+                    continue
+
                 if item is None:
                     # สัญญาณจบเทิร์น (turnComplete) — ส่งหลังจากเล่นเสียงค้างหมดแล้ว
                     next_send = 0.0
@@ -348,6 +357,15 @@ class GeminiBridgeSession:
         self.drop_until = asyncio.get_running_loop().time() + 1.5
         self.clear_outbound_audio()
 
+    async def send_audio_stream_end(self):
+        if not self.gemini_ws or self.ai_speaking:
+            return
+        try:
+            await self.gemini_ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+            log.info("Sent audioStreamEnd to Gemini")
+        except Exception as exc:
+            log.warning("Failed sending audioStreamEnd: %s", exc)
+
     async def send_text_prompt(self, text: str):
         if not self.gemini_ws or not text.strip():
             return
@@ -487,6 +505,8 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                     await session.start_gemini(payload)
                 elif mtype == "interrupt":
                     await session.handle_barge_in()
+                elif mtype == "speech_end":
+                    await session.send_audio_stream_end()
                 elif mtype == "text_prompt":
                     await session.send_text_prompt(payload.get("text", ""))
                 elif mtype == "status_report":
