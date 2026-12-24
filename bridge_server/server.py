@@ -338,12 +338,10 @@ class GeminiBridgeSession:
             return
         msg = {
             "realtimeInput": {
-                "mediaChunks": [
-                    {
-                        "mimeType": "audio/pcm;rate=16000",
-                        "data": base64.b64encode(pcm_16k).decode("ascii"),
-                    }
-                ]
+                "audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": base64.b64encode(pcm_16k).decode("ascii"),
+                }
             }
         }
         try:
