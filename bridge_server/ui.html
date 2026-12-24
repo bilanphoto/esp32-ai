@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🤖 Xiaozhi AI — Live Screen</title>
+<style>
+  :root{
+    --bg:#0b0f17;--panel:#131a26;--card:#172030;--border:#263248;
+    --accent:#3b82f6;--accent2:#10b981;--warn:#f59e0b;--text:#edf2f7;--muted:#8fa3bf;
+  }
+  *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  body{margin:0;background:radial-gradient(circle at top,#142038 0%,var(--bg) 55%);color:var(--text);min-height:100vh}
+  header{position:sticky;top:0;z-index:20;backdrop-filter:blur(12px);background:rgba(11,15,23,.82);border-bottom:1px solid var(--border);padding:14px 22px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px}
+  .brand h1{margin:0;font-size:1.15rem;letter-spacing:.2px}
+  .pills{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .pill{font-size:.78rem;padding:5px 11px;border-radius:999px;background:var(--panel);border:1px solid var(--border);color:var(--muted);font-weight:600}
+  .pill.ok{color:#6ee7b7;border-color:#059669;background:rgba(16,185,129,.12)}
+  .pill.bad{color:#fca5a5;border-color:#dc2626;background:rgba(239,68,68,.12)}
+  button{background:var(--panel);color:var(--text);border:1px solid var(--border);padding:7px 13px;border-radius:9px;cursor:pointer;font-weight:600;font-size:.82rem;transition:.15s}
+  button:hover{border-color:var(--accent);background:#1b263b}
+  main{max-width:1120px;margin:0 auto;padding:22px}
+  .empty{text-align:center;padding:64px 20px;border:1px dashed var(--border);border-radius:18px;background:rgba(19,26,38,.55)}
+  .empty h2{margin:0 0 8px;font-size:1.3rem}
+  .empty p{margin:0 0 18px;color:var(--muted);font-size:.95rem}
+  .chips{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .chip{background:var(--card);border:1px solid var(--border);padding:8px 13px;border-radius:10px;font-size:.84rem;color:#bfdbfe}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:16px;overflow:hidden;display:flex;flex-direction:column;animation:pop .28s ease-out;box-shadow:0 10px 28px rgba(0,0,0,.28)}
+  @keyframes pop{from{opacity:0;transform:translateY(12px) scale(.98)}to{opacity:1;transform:none}}
+  .card-img-wrap{position:relative;background:#0a0e16;max-height:240px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+  .card-img{width:100%;max-height:240px;object-fit:cover;display:block}
+  .card-body{padding:15px 16px;display:flex;flex-direction:column;gap:8px;flex:1}
+  .card-meta{display:flex;align-items:center;justify-content:space-between;font-size:.74rem;color:var(--muted)}
+  .tag{padding:2px 8px;border-radius:999px;font-weight:700;text-transform:uppercase;letter-spacing:.3px;background:rgba(59,130,246,.16);color:#93c5fd;border:1px solid rgba(59,130,246,.35)}
+  .tag.image{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(16,185,129,.35)}
+  .tag.link{background:rgba(245,158,11,.16);color:#fcd34d;border-color:rgba(245,158,11,.35)}
+  .card-title{margin:0;font-size:1.05rem;line-height:1.35}
+  .card-text{margin:0;font-size:.9rem;line-height:1.55;color:#cbd5e1;white-space:pre-wrap;word-break:break-word}
+  .card-actions{margin-top:auto;padding-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+  .btn-link{display:inline-flex;align-items:center;gap:6px;text-decoration:none;background:var(--accent);color:#fff;padding:8px 13px;border-radius:9px;font-size:.84rem;font-weight:600}
+  .btn-link:hover{filter:brightness(1.1)}
+  .btn-copy{background:transparent;color:var(--muted)}
+  .toast{position:fixed;bottom:20px;right:20px;background:#1e293b;border:1px solid var(--accent);color:#fff;padding:10px 16px;border-radius:10px;font-size:.86rem;display:none;z-index:50}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span style="font-size:1.4rem">🤖</span>
+    <h1>Xiaozhi AI — Live Screen</h1>
+  </div>
+  <div class="pills">
+    <span id="uiStatus" class="pill bad">🔴 กำลังเชื่อมต่อ...</span>
+    <span id="espStatus" class="pill">บอร์ด: รอสถานะ</span>
+    <button onclick="clearCards()">🗑️ ล้างหน้าจอ</button>
+  </div>
+</header>
+
+<main>
+  <div id="emptyState" class="empty">
+    <h2>พร้อมรับข้อมูลจากบอร์ด ESP32-C3 แบบเรียลไทม์</h2>
+    <p>เปิดหน้านี้ทิ้งไว้บนจอคอมหรือมือถือ แล้วลองพูดสั่งหุ่นยนต์ของคุณได้เลย:</p>
+    <div class="chips">
+      <div class="chip">🖼️ "หารูปหอไอเฟลส่งขึ้นหน้าจอหน่อย"</div>
+      <div class="chip">🔗 "หาข้อมูลเกาะช้างพร้อมลิงก์ส่งเข้าจอ"</div>
+      <div class="chip">🗺️ "ส่งลิงก์แผนที่ไปสนามบินสุวรรณภูมิเข้าจอ"</div>
+      <div class="chip">📝 "สรุปวิธีต้มไข่ยางมะตูมส่งขึ้นหน้าจอ"</div>
+    </div>
+  </div>
+  <div id="cardGrid" class="grid"></div>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const grid = document.getElementById('cardGrid');
+const emptyState = document.getElementById('emptyState');
+const uiStatus = document.getElementById('uiStatus');
+const espStatus = document.getElementById('espStatus');
+let ws = null;
+let cards = [];
+
+function showToast(msg){
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  setTimeout(()=> t.style.display = 'none', 2800);
+}
+
+function esc(s){
+  return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+function renderCards(){
+  emptyState.style.display = cards.length ? 'none' : 'block';
+  grid.innerHTML = cards.map((c, idx) => {
+    const type = c.card_type || (c.image_url ? 'image' : (c.url ? 'link' : 'note'));
+    const tagLabel = type === 'image' ? '🖼️ Image' : type === 'link' ? '🔗 Link' : '📝 Note';
+    const imgHtml = c.image_url
+      ? `<div class="card-img-wrap"><a href="${esc(c.image_url)}" target="_blank" rel="noopener"><img class="card-img" src="${esc(c.image_url)}" alt="${esc(c.title)}" onerror="this.parentElement.parentElement.style.display='none'"></a></div>`
+      : '';
+    const linkBtn = c.url
+      ? `<a class="btn-link" href="${esc(c.url)}" target="_blank" rel="noopener">🌐 เปิดลิงก์</a>`
+      : '';
+    return `
+      <article class="card">
+        ${imgHtml}
+        <div class="card-body">
+          <div class="card-meta">
+            <span class="tag ${esc(type)}">${tagLabel}</span>
+            <span>${esc(c.time_th || '')}</span>
+          </div>
+          <h3 class="card-title">${esc(c.title || 'ข้อมูลจาก Xiaozhi')}</h3>
+          ${c.content ? `<p class="card-text">${esc(c.content)}</p>` : ''}
+          <div class="card-actions">
+            ${linkBtn}
+            <button class="btn-copy" onclick="copyCard(${idx})">📋 คัดลอก</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+function copyCard(idx){
+  const c = cards[idx];
+  if(!c) return;
+  const txt = [c.title, c.content, c.url].filter(Boolean).join('\n');
+  navigator.clipboard?.writeText(txt).then(()=> showToast('คัดลอกข้อความแล้ว'));
+}
+
+async function clearCards(){
+  cards = [];
+  renderCards();
+  try{ await fetch('/api/screen/clear', {method:'POST'}); }catch(e){}
+  showToast('ล้างหน้าจอแล้ว');
+}
+
+function connectWS(){
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws-ui`);
+  ws.onopen = () => {
+    uiStatus.className = 'pill ok';
+    uiStatus.textContent = '🟢 Live Connected';
+  };
+  ws.onclose = () => {
+    uiStatus.className = 'pill bad';
+    uiStatus.textContent = '🔴 กำลังเชื่อมต่อใหม่...';
+    setTimeout(connectWS, 2500);
+  };
+  ws.onmessage = (ev) => {
+    try{
+      const msg = JSON.parse(ev.data);
+      if(msg.type === 'init'){
+        cards = (msg.cards || []).slice().reverse();
+        updateEspBadge(msg.esp_connected);
+        renderCards();
+      } else if(msg.type === 'card'){
+        cards.unshift(msg.card);
+        if(cards.length > 50) cards.pop();
+        renderCards();
+        showToast('📩 รับข้อมูลใหม่: ' + (msg.card.title || 'จากบอร์ด'));
+      } else if(msg.type === 'clear'){
+        cards = [];
+        renderCards();
+      } else if(msg.type === 'esp_status'){
+        updateEspBadge(msg.esp_connected);
+      }
+    }catch(e){ console.error(e); }
+  };
+}
+
+function updateEspBadge(online){
+  espStatus.className = online ? 'pill ok' : 'pill';
+  espStatus.textContent = online ? '🤖 บอร์ดออนไลน์' : '🤖 บอร์ดออฟไลน์';
+}
+
+connectWS();
+</script>
+</body>
+</html>

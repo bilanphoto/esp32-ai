@@ -22,8 +22,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 from dotenv import load_dotenv
+from urllib.parse import quote
 import websockets
 
 load_dotenv()
@@ -43,6 +44,126 @@ DEFAULT_GEMINI_MODEL = os.getenv(
 )
 OTA_DIR = Path(os.getenv("OTA_DIR", Path(__file__).parent / "ota"))
 OTA_DIR.mkdir(parents=True, exist_ok=True)
+UI_HTML_PATH = Path(__file__).parent / "ui.html"
+
+# Live Screen Companion State (เก็บการ์ดล่าสุด 50 รายการ + Broadcast ไปทุกจอที่เปิดอยู่)
+UI_CLIENTS: set[web.WebSocketResponse] = set()
+SCREEN_CARDS: list[dict] = []
+ACTIVE_ESP_COUNT: int = 0
+
+
+async def broadcast_ui(payload: dict):
+    if not UI_CLIENTS:
+        return
+    text = json.dumps(payload, ensure_ascii=False)
+    dead = []
+    for client in list(UI_CLIENTS):
+        try:
+            if client.closed:
+                dead.append(client)
+            else:
+                await client.send_str(text)
+        except Exception:
+            dead.append(client)
+    for d in dead:
+        UI_CLIENTS.discard(d)
+
+
+async def push_screen_card(
+    title: str,
+    content: str = "",
+    url: str = "",
+    image_url: str = "",
+    card_type: str = "",
+) -> dict:
+    now_th = datetime.now(THAI_TZ).strftime("%H:%M:%S")
+    ctype = card_type or ("image" if image_url else ("link" if url else "note"))
+    card = {
+        "card_type": ctype,
+        "title": title.strip() or "ข้อมูลจาก Xiaozhi",
+        "content": content.strip(),
+        "url": url.strip(),
+        "image_url": image_url.strip(),
+        "time_th": now_th,
+    }
+    SCREEN_CARDS.append(card)
+    if len(SCREEN_CARDS) > 50:
+        del SCREEN_CARDS[:-50]
+    await broadcast_ui({"type": "card", "card": card})
+    log.info("Pushed card to %d Live Screen(s): %s", len(UI_CLIENTS), card["title"])
+    return card
+
+
+async def search_web_for_screen(query: str, want_image: bool = False) -> dict:
+    """ค้นหาข้อมูล/รูปภาพจริงจาก Wikipedia (TH/EN) + สร้างลิงก์ Google Search/Images"""
+    q = query.strip()
+    title = q
+    summary = ""
+    page_url = f"https://www.google.com/search?q={quote(q)}"
+    image_url = ""
+
+    timeout = ClientTimeout(total=6)
+    headers = {"User-Agent": "XiaozhiGeminiAI/1.6 (https://github.com/bilanphoto/esp32-ai)"}
+
+    async with ClientSession(timeout=timeout, headers=headers) as http:
+        # ลองค้นหาจาก Wikipedia ภาษาไทยก่อน ถ้าไม่เจอค่อยลองภาษาอังกฤษ
+        for lang in ("th", "en"):
+            try:
+                search_url = (
+                    f"https://{lang}.wikipedia.org/w/api.php"
+                    f"?action=query&list=search&srsearch={quote(q)}&srlimit=1&format=json"
+                )
+                async with http.get(search_url) as r:
+                    if r.status != 200:
+                        continue
+                    sdata = await r.json()
+                    hits = sdata.get("query", {}).get("search", [])
+                    if not hits:
+                        continue
+                    best_title = hits[0]["title"]
+
+                sum_url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(best_title)}"
+                async with http.get(sum_url) as r2:
+                    if r2.status != 200:
+                        continue
+                    info = await r2.json()
+                    title = info.get("title") or best_title
+                    summary = (info.get("extract") or "")[:420]
+                    page_url = (
+                        info.get("content_urls", {}).get("desktop", {}).get("page")
+                        or page_url
+                    )
+                    thumb = info.get("originalimage", {}).get("source") or info.get("thumbnail", {}).get("source") or ""
+                    if thumb:
+                        image_url = thumb
+                    if summary or image_url:
+                        break
+            except Exception as exc:
+                log.warning("Wiki search (%s) failed: %s", lang, exc)
+
+    if want_image and not image_url:
+        page_url = f"https://www.google.com/search?tbm=isch&q={quote(q)}"
+        if not summary:
+            summary = f"คลิกปุ่มด้านล่างเพื่อดูรูปภาพของ \"{q}\" บน Google Images"
+    elif not summary:
+        summary = f"คลิกปุ่มด้านล่างเพื่อเปิดผลการค้นหา \"{q}\" บน Google"
+
+    card_type = "image" if image_url else "link"
+    card = await push_screen_card(
+        title=title,
+        content=summary,
+        url=page_url,
+        image_url=image_url,
+        card_type=card_type,
+    )
+    return {
+        "sent_to_screen": True,
+        "screens_online": len(UI_CLIENTS),
+        "title": card["title"],
+        "summary": card["content"][:220],
+        "has_image": bool(card["image_url"]),
+        "url": card["url"],
+    }
 
 GEMINI_LIVE_WS_BASE = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -355,6 +476,7 @@ class GeminiBridgeSession:
                             "text": (
                                 system_prompt
                                 + "\n\nหากผู้ใช้ถามเรื่องเวลา วันที่ หรือวันอะไร ให้เรียกเครื่องมือ get_current_time เสมอแล้วตอบตามเวลาประเทศไทย (UTC+7) ห้ามเดาเวลาเอง"
+                                + "\nหากผู้ใช้ขอให้ค้นหาข้อมูล รูปภาพ ลิงก์ แผนที่ หรือส่งข้อความ/สรุปขึ้นหน้าจอคอม ให้เรียกใช้ search_web_and_show (เมื่อต้องหาข้อมูล/รูป/ลิงก์จากเน็ต) หรือ send_to_screen (เมื่อส่งสรุป ลิงก์ YouTube/Google Maps หรือโน้ตขึ้นหน้าจอ) แล้วบอกผู้ใช้สั้นๆ ว่าส่งขึ้นหน้าจอให้แล้ว"
                                 + "\nหากผู้ใช้ถามเรื่องสถานะของตัวคุณเอง เช่น แบตเตอรี่กี่เปอร์เซ็นต์ อุณหภูมิบอร์ด WiFi IP RAM หรือเวลาทำงาน ให้เรียกใช้เครื่องมือ get_system_status เสมอแล้วตอบตามข้อมูลจริง หาก battery_supported เป็น false ให้แจ้งตรงๆ ว่าบอร์ดรุ่นนี้ไม่ได้ต่อวงจรวัดแบตไว้ที่ขา ADC หากผู้ใช้สั่งเพิ่มหรือลดเสียงให้เรียก set_speaker_volume และหากผู้ใช้สั่งเปลี่ยนโทนเสียง (เช่น เสียงเด็ก เสียงหุ่นยนต์ หุ่นยนต์จิ๋ว หรือเสียงปกติ) ให้เรียก set_voice_fx"
                             )
                         }
@@ -369,6 +491,54 @@ class GeminiBridgeSession:
                                 "parameters": {
                                     "type": "OBJECT",
                                     "properties": {},
+                                },
+                            },
+                            {
+                                "name": "search_web_and_show",
+                                "description": "ค้นหาข้อมูล รูปภาพ และลิงก์จากอินเทอร์เน็ตแล้วส่งขึ้นแสดงบนหน้าจอคอมพิวเตอร์/มือถือของผู้ใช้ทันที",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "query": {
+                                            "type": "STRING",
+                                            "description": "คำค้นหา เช่น หอไอเฟล, เกาะช้าง, ราคาน้ำมันวันนี้",
+                                        },
+                                        "want_image": {
+                                            "type": "BOOLEAN",
+                                            "description": "ตั้งเป็น true หากผู้ใช้ต้องการดูรูปภาพ",
+                                        },
+                                    },
+                                    "required": ["query"],
+                                },
+                            },
+                            {
+                                "name": "send_to_screen",
+                                "description": "ส่งการ์ดข้อความ สรุป ลิงก์ (เช่น Google Maps, YouTube, เว็บไซต์) หรือรูปภาพขึ้นหน้าจอคอมพิวเตอร์ของผู้ใช้ทันที",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "title": {
+                                            "type": "STRING",
+                                            "description": "หัวข้อการ์ดที่แสดงบนหน้าจอ",
+                                        },
+                                        "content": {
+                                            "type": "STRING",
+                                            "description": "รายละเอียดหรือสรุปข้อความที่ต้องการแสดง",
+                                        },
+                                        "url": {
+                                            "type": "STRING",
+                                            "description": "ลิงก์ URL ที่กดเปิดได้ (ถ้ามี)",
+                                        },
+                                        "image_url": {
+                                            "type": "STRING",
+                                            "description": "ลิงก์รูปภาพโดยตรง (ถ้ามี)",
+                                        },
+                                        "card_type": {
+                                            "type": "STRING",
+                                            "description": "ประเภทการ์ด: note, link, หรือ image",
+                                        },
+                                    },
+                                    "required": ["title"],
                                 },
                             },
                             {
@@ -569,6 +739,23 @@ class GeminiBridgeSession:
 
             if name == "get_current_time":
                 result = get_thai_datetime_info()
+            elif name == "search_web_and_show":
+                q = str(args.get("query", "")).strip()
+                want_img = bool(args.get("want_image", False))
+                result = await search_web_for_screen(q, want_image=want_img)
+            elif name == "send_to_screen":
+                card = await push_screen_card(
+                    title=str(args.get("title", "ข้อมูลจาก Xiaozhi")),
+                    content=str(args.get("content", "")),
+                    url=str(args.get("url", "")),
+                    image_url=str(args.get("image_url", "")),
+                    card_type=str(args.get("card_type", "")),
+                )
+                result = {
+                    "sent_to_screen": True,
+                    "screens_online": len(UI_CLIENTS),
+                    "title": card["title"],
+                }
             elif name == "get_system_status":
                 result = await self.request_esp_rpc({"type": "get_status"})
             elif name == "set_speaker_volume":
@@ -600,10 +787,13 @@ class GeminiBridgeSession:
 
 
 async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+    global ACTIVE_ESP_COUNT
     esp_ws = web.WebSocketResponse(heartbeat=20.0)
     await esp_ws.prepare(request)
     peer = request.remote
     log.info("ESP32 connected from %s", peer)
+    ACTIVE_ESP_COUNT += 1
+    await broadcast_ui({"type": "esp_status", "esp_connected": ACTIVE_ESP_COUNT > 0})
 
     session = GeminiBridgeSession(esp_ws)
     try:
@@ -632,9 +822,47 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 log.warning("ESP32 WS error: %s", esp_ws.exception())
     finally:
         await session.stop_gemini()
+        ACTIVE_ESP_COUNT = max(0, ACTIVE_ESP_COUNT - 1)
+        await broadcast_ui({"type": "esp_status", "esp_connected": ACTIVE_ESP_COUNT > 0})
         log.info("ESP32 disconnected (%s)", peer)
 
     return esp_ws
+
+
+async def ui_page_handler(_request: web.Request) -> web.StreamResponse:
+    if UI_HTML_PATH.is_file():
+        return web.FileResponse(path=UI_HTML_PATH)
+    return web.Response(status=404, text="ui.html not found")
+
+
+async def ws_ui_handler(request: web.Request) -> web.WebSocketResponse:
+    ui_ws = web.WebSocketResponse(heartbeat=25.0)
+    await ui_ws.prepare(request)
+    UI_CLIENTS.add(ui_ws)
+    log.info("Live Screen UI connected (%d active)", len(UI_CLIENTS))
+    try:
+        await ui_ws.send_str(
+            json.dumps(
+                {
+                    "type": "init",
+                    "cards": SCREEN_CARDS,
+                    "esp_connected": ACTIVE_ESP_COUNT > 0,
+                },
+                ensure_ascii=False,
+            )
+        )
+        async for _msg in ui_ws:
+            pass
+    finally:
+        UI_CLIENTS.discard(ui_ws)
+        log.info("Live Screen UI disconnected (%d active)", len(UI_CLIENTS))
+    return ui_ws
+
+
+async def clear_screen_handler(_request: web.Request) -> web.Response:
+    SCREEN_CARDS.clear()
+    await broadcast_ui({"type": "clear"})
+    return web.json_response({"ok": True})
 
 
 async def ota_handler(request: web.Request) -> web.StreamResponse:
@@ -664,8 +892,11 @@ async def health_handler(_request: web.Request) -> web.Response:
 
 def create_app() -> web.Application:
     app = web.Application()
-    app.router.add_get("/", health_handler)
+    app.router.add_get("/", ui_page_handler)
+    app.router.add_get("/board", ui_page_handler)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/ws-ui", ws_ui_handler)
+    app.router.add_post("/api/screen/clear", clear_screen_handler)
     app.router.add_get("/ota/{filename}", ota_handler)
     app.router.add_get("/health", health_handler)
     return app
