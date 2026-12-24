@@ -43,6 +43,13 @@
   .btn-link:hover{filter:brightness(1.1)}
   .btn-copy{background:transparent;color:var(--muted)}
   .toast{position:fixed;bottom:20px;right:20px;background:#1e293b;border:1px solid var(--accent);color:#fff;padding:10px 16px;border-radius:10px;font-size:.86rem;display:none;z-index:50}
+  .lightbox{position:fixed;inset:0;z-index:100;background:rgba(5,8,14,.92);backdrop-filter:blur(10px);display:none;align-items:center;justify-content:center;padding:24px;animation:pop .2s ease-out}
+  .lightbox.open{display:flex}
+  .lb-box{max-width:92vw;max-height:92vh;background:var(--card);border:1px solid var(--border);border-radius:18px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.6)}
+  .lb-top{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--border);gap:12px}
+  .lb-top h3{margin:0;font-size:1.05rem}
+  .lb-img{max-width:90vw;max-height:72vh;object-fit:contain;background:#070a10;display:block}
+  .lb-foot{padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:.88rem;color:#cbd5e1}
 </style>
 </head>
 <body>
@@ -74,6 +81,20 @@
 </main>
 
 <div id="toast" class="toast"></div>
+
+<div id="lightbox" class="lightbox" onclick="if(event.target===this)closeLightbox()">
+  <div class="lb-box">
+    <div class="lb-top">
+      <h3 id="lbTitle">รูปภาพจาก Bilan AI</h3>
+      <button onclick="closeLightbox()">✕ ปิด (ESC)</button>
+    </div>
+    <img id="lbImg" class="lb-img" src="" alt="">
+    <div class="lb-foot">
+      <span id="lbDesc" style="flex:1;min-width:200px"></span>
+      <a id="lbLink" class="btn-link" href="#" target="_blank" rel="noopener" style="display:none">🌐 เปิดต้นฉบับ</a>
+    </div>
+  </div>
+</div>
 
 <script>
 const grid = document.getElementById('cardGrid');
@@ -117,13 +138,30 @@ function esc(s){
   return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 }
 
+function openLightbox(card){
+  if(!card || !card.image_url) return;
+  document.getElementById('lbTitle').textContent = card.title || 'รูปภาพจาก Bilan AI';
+  document.getElementById('lbImg').src = card.image_url;
+  document.getElementById('lbDesc').textContent = card.content || '';
+  const lnk = document.getElementById('lbLink');
+  if(card.url){ lnk.href = card.url; lnk.style.display = 'inline-flex'; }
+  else { lnk.style.display = 'none'; }
+  document.getElementById('lightbox').classList.add('open');
+}
+
+function closeLightbox(){
+  document.getElementById('lightbox').classList.remove('open');
+}
+
+document.addEventListener('keydown', e => { if(e.key === 'Escape') closeLightbox(); });
+
 function renderCards(){
   emptyState.style.display = cards.length ? 'none' : 'block';
   grid.innerHTML = cards.map((c, idx) => {
     const type = c.card_type || (c.image_url ? 'image' : (c.url ? 'link' : 'note'));
     const tagLabel = type === 'image' ? '🖼️ Image' : type === 'link' ? '🔗 Link' : '📝 Note';
     const imgHtml = c.image_url
-      ? `<div class="card-img-wrap"><a href="${esc(c.image_url)}" target="_blank" rel="noopener"><img class="card-img" src="${esc(c.image_url)}" alt="${esc(c.title)}" onerror="this.parentElement.parentElement.style.display='none'"></a></div>`
+      ? `<div class="card-img-wrap" style="cursor:zoom-in" onclick="openLightbox(cards[${idx}])"><img class="card-img" src="${esc(c.image_url)}" alt="${esc(c.title)}" onerror="this.parentElement.style.display='none'"></div>`
       : '';
     const linkBtn = c.url
       ? `<a class="btn-link" href="${esc(c.url)}" target="_blank" rel="noopener">🌐 เปิดลิงก์</a>`
@@ -186,7 +224,10 @@ function connectWS(){
         if(cards.length > 50) cards.pop();
         renderCards();
         showToast('📩 รับข้อมูลใหม่: ' + (msg.card.title || 'จากบอร์ด'));
-        if(msg.card && msg.card.url){
+        if(msg.card && msg.card.image_url){
+          // ถ้ารูปมา -> เปิดขยายเต็มจอทันทีบนหน้า Bilan AI (ไม่ติด Pop-up Blocker!)
+          openLightbox(msg.card);
+        } else if(msg.card && msg.card.url){
           tryAutoOpenUrl(msg.card.url);
         }
       } else if(msg.type === 'clear'){

@@ -95,23 +95,23 @@ async def push_screen_card(
 
 
 async def search_web_for_screen(query: str, want_image: bool = False) -> dict:
-    """ค้นหาข้อมูล/รูปภาพจริงจาก Wikipedia (TH/EN) + สร้างลิงก์ Google Search/Images"""
+    """ค้นหาข้อมูล/รูปภาพจริงจาก Wikipedia (TH/EN) + Wikimedia Commons Image Search"""
     q = query.strip()
     title = q
     summary = ""
     page_url = f"https://www.google.com/search?q={quote(q)}"
     image_url = ""
 
-    timeout = ClientTimeout(total=6)
-    headers = {"User-Agent": "XiaozhiGeminiAI/1.6 (https://github.com/bilanphoto/esp32-ai)"}
+    timeout = ClientTimeout(total=7)
+    headers = {"User-Agent": "BilanAI/1.6 (https://github.com/bilanphoto/esp32-ai)"}
 
     async with ClientSession(timeout=timeout, headers=headers) as http:
-        # ลองค้นหาจาก Wikipedia ภาษาไทยก่อน ถ้าไม่เจอค่อยลองภาษาอังกฤษ
+        # 1) ค้นหาจาก Wikipedia (ไทย -> อังกฤษ) พร้อมดึงรูปภาพหลัก
         for lang in ("th", "en"):
             try:
                 search_url = (
                     f"https://{lang}.wikipedia.org/w/api.php"
-                    f"?action=query&list=search&srsearch={quote(q)}&srlimit=1&format=json"
+                    f"?action=query&list=search&srsearch={quote(q)}&srlimit=3&format=json"
                 )
                 async with http.get(search_url) as r:
                     if r.status != 200:
@@ -120,26 +120,58 @@ async def search_web_for_screen(query: str, want_image: bool = False) -> dict:
                     hits = sdata.get("query", {}).get("search", [])
                     if not hits:
                         continue
-                    best_title = hits[0]["title"]
 
-                sum_url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(best_title)}"
-                async with http.get(sum_url) as r2:
-                    if r2.status != 200:
-                        continue
-                    info = await r2.json()
-                    title = info.get("title") or best_title
-                    summary = (info.get("extract") or "")[:420]
-                    page_url = (
-                        info.get("content_urls", {}).get("desktop", {}).get("page")
-                        or page_url
-                    )
-                    thumb = info.get("originalimage", {}).get("source") or info.get("thumbnail", {}).get("source") or ""
-                    if thumb:
-                        image_url = thumb
-                    if summary or image_url:
-                        break
+                for hit in hits:
+                    cand_title = hit["title"]
+                    sum_url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(cand_title)}"
+                    async with http.get(sum_url) as r2:
+                        if r2.status != 200:
+                            continue
+                        info = await r2.json()
+                        cand_img = (
+                            info.get("originalimage", {}).get("source")
+                            or info.get("thumbnail", {}).get("source")
+                            or ""
+                        )
+                        if not summary:
+                            title = info.get("title") or cand_title
+                            summary = (info.get("extract") or "")[:360]
+                            page_url = (
+                                info.get("content_urls", {}).get("desktop", {}).get("page")
+                                or page_url
+                            )
+                        if cand_img:
+                            image_url = cand_img
+                            title = info.get("title") or cand_title
+                            if info.get("extract"):
+                                summary = info["extract"][:360]
+                            break
+                if image_url or (not want_image and summary):
+                    break
             except Exception as exc:
                 log.warning("Wiki search (%s) failed: %s", lang, exc)
+
+        # 2) ถ้ายังไม่ได้รูป (และผู้ใช้ขอรูป) ค้นหาไฟล์ภาพตรงจาก Wikimedia Commons
+        if want_image and not image_url:
+            try:
+                commons_url = (
+                    "https://commons.wikimedia.org/w/api.php"
+                    f"?action=query&generator=search&gsrnamespace=6&gsrsearch={quote(q)}"
+                    "&gsrlimit=5&prop=imageinfo&iiprop=url|mime&iiurlwidth=1280&format=json"
+                )
+                async with http.get(commons_url) as rc:
+                    if rc.status == 200:
+                        cdata = await rc.json()
+                        pages = cdata.get("query", {}).get("pages", {})
+                        for p in pages.values():
+                            ii = (p.get("imageinfo") or [{}])[0]
+                            mime = ii.get("mime", "")
+                            if mime.startswith("image/") and "svg" not in mime:
+                                image_url = ii.get("thumburl") or ii.get("url") or ""
+                                if image_url:
+                                    break
+            except Exception as exc:
+                log.warning("Commons image search failed: %s", exc)
 
     if want_image and not image_url:
         page_url = f"https://www.google.com/search?tbm=isch&q={quote(q)}"
